@@ -18,7 +18,7 @@ function sample(pid, start = 2500) {
   }, 20);
 }
 
-function fixture(snapshots, choice, change = true) {
+function fixture(snapshots, choice) {
   const calls = [];
   const vscode = {
     extensions: { getExtension: () => ({ packageJSON: { contributes: { customEditors: [{ viewType: editor }] } },
@@ -26,7 +26,7 @@ function fixture(snapshots, choice, change = true) {
     Uri: { from: obj => obj }, ProgressLocation: { Notification: 15 },
     window: {
       showWarningMessage: async (msg, detail, ...buttons) => {
-        calls.push(['modal', msg, buttons]);
+        calls.push(['modal', msg, buttons, detail.detail]);
         return choice;
       },
       showInformationMessage: msg => calls.push(['info', msg]),
@@ -40,7 +40,6 @@ function fixture(snapshots, choice, change = true) {
       if (!snapshots.length) throw Error('unexpected refresh');
       return snapshots.shift();
     },
-    change: async item => { calls.push(['stop', item.backend.pid]); return change; },
     terminal: () => calls.push(['terminal']), delay: async () => {}
   });
   return { service, calls, vscode };
@@ -89,21 +88,29 @@ test('waiting is cancellable and cannot signal an old process', async () => {
   assert.deepEqual(calls.map(c => c[0]), ['modal']);
 });
 
-test('stop path requires follow-up confirmation and fresh evidence of release', async () => {
-  const end = '结束旧后台并接管…';
-  const cancelled = fixture([sample(100)], end, false);
-  await cancelled.service.takeover(uri);
-  assert.deepEqual(cancelled.calls.map(c => c[0]), ['modal', 'stop']);
-  const stale = fixture([sample(100), sample(300)], end);
-  await assert.rejects(stale.service.takeover(uri), /PID 300/);
-  assert.deepEqual(stale.calls.map(c => c[0]), ['modal', 'stop']);
-  const released = fixture([sample(100), sample(), sample(200)], end);
-  await released.service.takeover(uri);
-  assert.deepEqual(released.calls.map(c => c[0]), ['modal', 'stop', 'vscode.openWith', 'info']);
+test('a session takeover only offers wait or reconnect, even for a stoppable backend', async () => {
+  const data = sample(100);
+  assert.equal(data.backends[0].stoppable, true);
+  const retired = fixture([data], '结束旧后台并接管…');
+  await retired.service.takeover(uri);
+  assert.deepEqual(retired.calls.map(c => c[0]), ['modal']);
+  assert.deepEqual(retired.calls[0][2], ['等待释放后接管']);
+  assert.match(retired.calls[0][3], /PID 分组/);
+  data.threads[0].route = 'attach';
+  const attach = fixture([data], '连回原后台');
+  await attach.service.takeover(uri);
+  assert.deepEqual(attach.calls.map(c => c[0]), ['modal', 'terminal']);
+  assert.deepEqual(attach.calls[0][2], ['等待释放后接管', '连回原后台']);
 });
 
-test('a replaced backend, blocked target or missing official extension cannot trigger termination', async () => {
-  const changed = fixture([sample(100, 4500)], '结束旧后台并接管…');
+test('takeover never follows a lock reacquired by a different backend after waiting', async () => {
+  const stale = fixture([sample(100), sample(), sample(300)], '等待释放后接管');
+  await assert.rejects(stale.service.takeover(uri), /PID 300/);
+  assert.deepEqual(stale.calls.map(c => c[0]), ['modal']);
+});
+
+test('a replaced backend, blocked target or missing official extension cannot trigger takeover', async () => {
+  const changed = fixture([sample(100, 4500)], '等待释放后接管');
   await assert.rejects(changed.service.takeover({ thread: { id }, backend: sample(100).backends[0] }), /更换/);
   assert.deepEqual(changed.calls, []);
   const conflict = sample(100);
@@ -183,15 +190,52 @@ test('a bridged server remains local and only a recent idle conflict allows sing
   const snapshot = make();
   const [row] = sidebarRows(snapshot);
   assert.equal(row.isLocal, true);
-  assert.equal(row.bridge, true);
   assert.equal(row.canRelease, true);
+  assert.equal(snapshot.threads[0].needsBridge, false);
+  assert.equal(snapshot.backends[0].canReleaseBackend, true);
   assert.equal(row.canTakeOver, false);
   assert.equal(row.interrupt, false);
   assert.equal(snapshot.backends[0].stoppable, false);
   assert.deepEqual(row.badges.map(b => b.text), ['Codex 扩展', '当前后台', '空闲']);
-  for (const patch of [{ current: true }, { agent: true }, { conflict: false }, { status: 'active' },
+  for (const patch of [{ current: true }, { agent: true }, { conflict: false }, { status: 'active' }, { last_status: 'active' },
     { source: 'history' }, { status: 'unknown' }, { pids: [] }, { route: 'blocked' }]) {
-    assert.equal(make(patch).threads[0].canRelease, false);
+    const t = make(patch).threads[0];
+    assert.equal(t.canRelease, false);
+    assert.equal(t.needsBridge, false);
+  }
+});
+
+test('a local conflict without a bridge offers setup only, never release permission', () => {
+  const make = patch => {
+    const data = sample(200);
+    Object.assign(data.threads[0], { conflict: true, status: 'unknown', source: 'history', ...patch });
+    return identify(data, 20);
+  };
+  const data = make();
+  assert.equal(data.threads[0].needsBridge, true);
+  assert.equal(data.threads[0].canRelease, false);
+  assert.equal(dashboardSnapshot(data).backends[0].canReleaseBackend, true);
+  for (const patch of [{ current: true }, { agent: true }, { conflict: false }, { status: 'active' },
+    { last_status: 'active' }, { pids: [200, 100] }, { route: 'blocked' }]) {
+    const t = make(patch).threads[0];
+    assert.equal(t.canRelease, false);
+    assert.equal(t.needsBridge, false);
+  }
+});
+
+test('only local unprotected backend groups with known main sessions expose backend release', () => {
+  assert.equal(sample(100).backends[0].canReleaseBackend, false);
+  assert.equal(sample(200).backends[0].canReleaseBackend, true);
+  for (const mutate of [
+    d => { d.backends[0].protected = true; },
+    d => { d.threads[0].agent = true; },
+    d => { d.threads[0].current = true; },
+    d => { d.threads = []; },
+    d => { d.backends[0].threads = []; }
+  ]) {
+    const data = sample(200);
+    mutate(data);
+    assert.equal(identify(data, 20).backends[0].canReleaseBackend, false);
   }
 });
 

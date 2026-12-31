@@ -83,9 +83,12 @@
           remaining.delete(id);
         }
       }
-      const canStop = b.stoppable === true && threads.length > 0 && threads.length === b.threads.length &&
-        threads.every(t => !protectedOwner(t, b) && t.route !== 'blocked');
-      return { key: `${b.pid}-${b.start}`, backend: b, threads, canStop };
+      // Verify the complete group before applying search or status filters.
+      const complete = threads.length > 0 && threads.length === b.threads.length &&
+        threads.every(t => !t.current && !t.agent && t.route !== 'blocked');
+      const canStop = complete && b.stoppable === true && threads.every(t => !protectedOwner(t, b));
+      const canReleaseBackend = complete && b.canReleaseBackend === true && b.isLocal === true && !b.protected;
+      return { key: `${b.pid}-${b.start}`, backend: b, threads, canStop, canReleaseBackend };
     });
     result.push({ key: 'unresolved', backend: null, threads: [...remaining.values()] });
     return result;
@@ -107,7 +110,7 @@
     const words = clean(query).toLowerCase().split(' ');
     const matches = text => words.every(w => text.toLowerCase().includes(w));
     const result = [];
-    for (const { key, backend, threads, canStop } of byBackend(snapshot)) {
+    for (const { key, backend, threads, canStop, canReleaseBackend } of byBackend(snapshot)) {
       const label = backend ? `PID ${backend.pid} ${backend.kind} ${backend.transport} ${backend.isLocal ? '当前窗口' : ''}` : '';
       const rows = threads.filter(t => {
         if (filter === 'external' && !external(t, backend)) return false;
@@ -117,15 +120,18 @@
           ...badges(t, backend).map(badge => badge.text)].join(' '));
       });
       if (rows.length || (backend && !threads.length && filter === 'all' && matches(label))) {
-        result.push({ key, backend, rows, total: threads.length, canStop });
+        result.push({ key, backend, rows, total: threads.length, canStop, canReleaseBackend });
       }
     }
     return result;
   }
 
   function actions(t, b) {
-    if (t.canRelease === true && t.conflict === true && !t.current && !t.agent && owner(t, b) &&
-        b.isLocal && !b.protected && t.route !== 'blocked' && status(t) !== 'active') return ['release', 'copy'];
+    if (t.conflict === true && !t.current && !t.agent && owner(t, b) && b.isLocal && !b.protected &&
+        t.route === 'wait' && t.status !== 'active' && t.last_status !== 'active') {
+      const ready = t.canRelease === true && b.bridge_pid > 0 && status(t) === 'idle';
+      if (ready || (t.needsBridge === true && !b.bridge_pid)) return ['release', 'copy'];
+    }
     if (!external(t, b)) return ['copy'];
     const list = ['handoff'];
     if (t.route === 'attach') {
@@ -142,15 +148,16 @@
 
   const api = acquireVsCodeApi();
   const root = document.getElementById('app');
-  const labels = { handoff: '接管到此窗口', attach: '连回原后台', release: '单独解锁', reload: '重载窗口解除…',
-    interrupt: '中断任务', stop: '终止后台', copy: '复制会话 ID' };
+  const labels = { handoff: '接管到此窗口', attach: '连回原后台', release: '单独解锁', releaseBackend: '解锁整个后台…',
+    interrupt: '中断任务', stop: '终止整个后台…', copy: '复制会话 ID' };
+  const setupHint = '当前后台未启用单会话解锁。可等待写锁释放，或为下次启动配置。此操作不会重载窗口。';
   const hints = {
-    handoff: '选择如何释放旧写锁，再在本窗口打开原会话。',
+    handoff: '等待这条会话释放写锁，再在本窗口打开原会话。',
     attach: '在终端连接原共享后台，让正在执行的任务继续运行。',
-    release: '通过原连接取消订阅这条空闲会话，保留后台和其他任务。',
-    reload: '重启整个窗口的扩展和 Codex 后台，影响同后台的所有会话。检测到运行中任务时不重载，操作前需要再次确认。',
+    release: '仅释放所选空闲会话，保留后台和其他任务。未启用时可选择等待或为下次启动配置。',
+    releaseBackend: '仅在当前后台的 PID 标题栏提供。确认后重载整个 VS Code 窗口，影响全部会话、子任务和其他扩展。检测到运行中的任务或未结束的记录时会取消重载。',
     interrupt: '只请求中断当前一轮，保留后台。写锁仍可能存在。',
-    stop: '终止整个后台，包括此 PID 下所有会话和子任务。请先在旧窗口返回聊天总览。'
+    stop: '仅在其他后台的 PID 标题栏提供。终止该 PID 下的所有会话和子任务。请先在旧窗口返回聊天总览。'
   };
   const icons = {
     refresh: 'M20 10a8 8 0 1 0-2 8 M20 4v6h-6',
@@ -240,13 +247,13 @@
   }
   descriptions.append(el('dt', '', '每行标签'), el('dd', '', '从左到右依次为客户端、后台归属和任务状态。「其他后台」可能在同一台机器上。'),
     el('dt', '', 'PID'), el('dd', '', '后台进程编号。同一编号下的主会话和子任务共用一个后台。'),
-    el('dt', '', 'CLI 提示占用'), el('dd', '', '任务结束后离开原会话，刷新检查写锁。若仍被占用，可在持锁窗口选择解除方式。确认释放后再到 CLI 按 R 重试。'),
+    el('dt', '', 'CLI 提示占用'), el('dd', '', '任务结束后离开原会话，在持锁窗口的对应会话行选择「单独解锁」。确认释放后再到 CLI 按 R 重试。'),
     el('dt', '', '顶部统计'), el('dd', '', '「全部后台」统计进程数，其余各项统计主会话数。搜索只筛选列表。'),
     el('dt', '', '已报占用'), el('dd', '', '最近 30 分钟内有占用报错。锁图标只表示存在写锁。'),
     el('dt', '', '轮次记录'), el('dd', '', '没有实时状态时优先显示已同步的轮次记录。悬停可查看来源和时间。持锁本身不能说明任务正在执行。'));
   help.append(descriptions);
   const configure = button('配置单会话解锁', 'secondary configure', 'configure', () => api.postMessage({ type: 'configure' }));
-  configure.title = '可选设置。配置后重载窗口，使新的 Codex 后台支持单独释放空闲会话。';
+  configure.title = '让新启动的 Codex 后台支持单独释放空闲会话。请等本窗口所有任务结束后再重载。';
   tools.append(field, configure, help);
   const alert = el('div', 'warning');
   alert.setAttribute('role', 'alert');
@@ -256,16 +263,16 @@
   let snapshot;
   let busy = false;
   function action(type, key, b, t) {
-    const mode = type === 'release' && !b.bridge_pid ? 'reload' : type;
-    const label = labels[mode];
+    const needsSetup = type === 'release' && t.needsBridge;
+    const label = labels[type] + (needsSetup ? '…' : '');
     const payload = { type };
     if (b) Object.assign(payload, { pid: b.pid, start: b.start });
     if (t) payload.id = t.id;
-    const btn = button(type === 'copy' ? '' : label, 'action ' + mode,
+    const btn = button(type === 'copy' ? '' : label, 'action ' + type,
       [key, type, t?.id].join(':'), () => api.postMessage(payload));
     const target = t ? clean(t.title) || t.id : 'PID ' + b.pid;
     btn.setAttribute('aria-label', label + ' · ' + target);
-    btn.title = type === 'copy' ? label + ' · ' + t.id : hints[mode];
+    btn.title = type === 'copy' ? label + ' · ' + t.id : needsSetup ? setupHint : hints[type];
     if (type === 'copy') btn.append(icon('copy'));
     btn.disabled = busy && type !== 'copy';
     return btn;
@@ -312,14 +319,13 @@
     else item.classList.add('readonly');
     if (b?.isLocal && conflict(t, b)) {
       const step = !available.includes('release') ? '请等任务完成后离开该会话，再刷新检查写锁。'
-        : b.bridge_pid ? '离开该会话后，选择「单独解锁」。'
-          : '离开会话后仍有锁？请先检查同后台的其他任务，重载将影响整个窗口。';
+        : t.needsBridge ? setupHint : '离开该会话后，选择「单独解锁」。';
       item.append(el('div', 'retry', step + '确认释放后，到 CLI 按 R 重试。'));
     }
     return item;
   }
 
-  function section({ key, backend: b, rows, total, canStop }) {
+  function section({ key, backend: b, rows, total, canStop, canReleaseBackend }) {
     const panel = el('section');
     const heading = el('div', 'group');
     const name = b ? 'PID ' + b.pid : '归属未核实';
@@ -352,10 +358,11 @@
     const title = el('h2');
     title.append(toggle);
     heading.append(title);
-    if (canStop) {
-      const stop = action('stop', key, b);
-      stop.title = `影响全部 ${total} 个主会话${agents}。 ` + hints.stop;
-      heading.append(stop);
+    if (canReleaseBackend || canStop) {
+      const type = canReleaseBackend ? 'releaseBackend' : 'stop';
+      const control = action(type, key, b);
+      control.title = `影响全部 ${total} 个主会话${agents}。 ` + hints[type];
+      heading.append(control);
     }
     panel.append(heading);
     if (!collapsed && rows.length) {

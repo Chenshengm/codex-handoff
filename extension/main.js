@@ -9,7 +9,7 @@ const { configure } = require('./configure');
 const viewId = 'codexHandoff.sessions';
 
 const emptyMessage = '当前未检测到后台持有的主会话。';
-const cliHint = '请等任务完成，离开会话并关闭对应标签页。若仍持锁，在总控选择解除方式。确认写锁释放后再到 CLI 按 R。';
+const cliHint = '等这条会话的任务完成，返回总览并关闭对应标签页，再选择「单独解锁」。确认写锁释放后再到 CLI 按 R。';
 
 function sidebarRows(snapshot) {
   const owners = new Map(snapshot.backends.map(b => [b.pid, b]));
@@ -17,7 +17,7 @@ function sidebarRows(snapshot) {
     const b = t.pids.length === 1 ? owners.get(t.pids[0]) : undefined;
     return { id: t.id, title: clean(t.title), cwd: clean(t.cwd), agentCount: t.agentCount, badges: badges(t, b),
       pid: b?.pid, start: b?.start, conflict: !!t.conflict, canTakeOver: t.canTakeOver,
-      canRelease: t.canRelease, bridge: !!b?.bridge_pid,
+      canRelease: t.canRelease, needsBridge: t.needsBridge,
       interrupt: describe(t).interrupt, attach: t.canTakeOver && t.route === 'attach', isLocal: t.isLocal };
   });
 }
@@ -29,12 +29,13 @@ function sessionItem(thread, group, { TreeItem, ThemeIcon }, backend) {
   item.thread = thread;
   item.backend = backend;
   const local = thread.isLocal;
+  const single = thread.canRelease || thread.needsBridge;
   item.contextValue = thread.canTakeOver ? info.contextValue.replace(/^thread(Open|Wait)/, '$&Locked') :
-    (thread.canRelease ? 'threadRelease' : 'threadProtected');
+    (single ? 'threadRelease' : 'threadProtected');
   const tags = badges(thread, backend);
   item.description = [thread.conflict && '已报占用', ...tags.map(x => x.text),
     thread.agentCount && thread.agentCount + ' 个子任务', thread.id.slice(-8)].filter(Boolean).join(' · ');
-  const action = thread.canRelease ? 'release' : thread.conflict && thread.canTakeOver ? 'takeover' : 'detail';
+  const action = single ? 'release' : thread.conflict && thread.canTakeOver ? 'takeover' : 'detail';
   item.command = { command: 'codexHandoff.' + action, title: '查看会话详情和操作', arguments: [{ thread, backend }] };
   item.iconPath = new ThemeIcon(local ? 'shield' : 'lock');
   item.tooltip = [
@@ -60,7 +61,10 @@ function tree(snapshot, visible, vscode) {
     parent.iconPath = new ThemeIcon(backend.isLocal ? 'shield' : 'server-process');
     parent.description = backend.isLocal ? '当前后台' : `${matches.length} 个主会话`;
     parent.tooltip = `后台共持有 ${threads.length - agentCount} 个主会话和 ${agentCount} 个子任务。`;
-    if (canStop(backend, byId)) {
+    if (backend.canReleaseBackend) {
+      parent.contextValue = 'localBackend';
+      parent.tooltip += '右键解锁整个后台会重载窗口。只解锁一条时，请右键对应会话。';
+    } else if (canStop(backend, byId)) {
       parent.contextValue = 'stoppable';
       parent.tooltip += '右键终止会影响整个后台，确认前可查看完整范围。';
     }
@@ -83,10 +87,10 @@ function install(context, vscode, execFile) {
   const changes = new vscode.EventEmitter();
   let roots = [], latest, busy = false;
   const panel = panelController(context, vscode, receive);
-  const handoff = createHandoff({ vscode, refresh, change, stop, terminal });
+  const handoff = createHandoff({ vscode, refresh, terminal });
   context.subscriptions.push(panel);
   const codexViews = [];
-  const unlock = createRelease({ context, vscode, refresh, run });
+  const unlock = createRelease({ context, vscode, refresh, run, terminal });
   function integrate() {
     const config = vscode.workspace.getConfiguration('codexHandoff');
     const enabled = !!vscode.extensions?.getExtension('openai.chatgpt') && config.get('showInCodex', true);
@@ -135,8 +139,9 @@ function install(context, vscode, execFile) {
 
   function publish() {
     if (!latest) return;
-    panel.send({ type: 'snapshot', snapshot: dashboardSnapshot(latest), time: Date.now(), busy });
-    const msg = { type: 'snapshot', rows: sidebarRows(latest), warnings: latest.warnings, busy };
+    const snapshot = dashboardSnapshot(latest);
+    panel.send({ type: 'snapshot', snapshot, time: Date.now(), busy });
+    const msg = { type: 'snapshot', rows: sidebarRows(latest), backends: snapshot.backends, warnings: latest.warnings, busy };
     for (const sidebar of codexViews) sidebar.send(msg);
   }
 
@@ -260,11 +265,11 @@ function install(context, vscode, execFile) {
     }
   }
 
-  async function release(item) {
+  async function release(item, action = unlock.release) {
     if (busy) throw new Error('请等待当前操作完成。');
     busy = true;
     publish();
-    try { return await unlock.release(item); }
+    try { return await action(item); }
     finally { busy = false; publish(); autoRefresh(); }
   }
 
@@ -293,7 +298,10 @@ function install(context, vscode, execFile) {
     if (!latest) throw new Error('请先刷新会话。');
     const backend = latest.backends.find(b => b.pid === msg.pid && b.start === msg.start);
     const thread = latest.threads.find(t => t.id === msg.id);
-    if (msg.type === 'stop' && backend) return change({ backend }, stop);
+    if (msg.type === 'stop' || msg.type === 'releaseBackend') {
+      if ('id' in msg || !backend) throw new Error('请刷新后在 PID 分组选择整后台操作。');
+      return msg.type === 'stop' ? change({ backend }, stop) : release({ backend }, unlock.releaseBackend);
+    }
     if (msg.type === 'detail' && thread && !thread.agent) return detail({ thread });
     if (msg.type === 'copy' && thread && !thread.agent) return vscode.env.clipboard.writeText(thread.id);
     if (!thread || thread.agent || (thread.pids.length && (!backend || !backend.threads.includes(thread.id)))) {
@@ -323,17 +331,27 @@ function install(context, vscode, execFile) {
       window.showWarningMessage('新会话已退出。请检查 Codex CLI 和默认共享后台，可在终端运行 codex app-server daemon start。');
     }
   }));
+  function groupCommand(contextValue, fn) {
+    return item => {
+      if (item?.contextValue !== contextValue || item.thread || !item.backend) {
+        throw new Error('整后台操作只能从对应的 PID 分组发起。');
+      }
+      return fn({ backend: item.backend });
+    };
+  }
+
   register('dashboard', panel.show);
   register('detail', detail);
   register('release', release);
+  register('releaseBackend', groupCommand('localBackend', item => release(item, unlock.releaseBackend)));
   register('configure', () => configure(context, vscode));
   register('help', async () => {
     const detail = [
-      '侧栏列出所有能匹配到持锁后台的主会话，子任务已折叠。「已报占用」表示近 30 分钟打开时曾遇到冲突。',
+      '侧栏按后台 PID 分组，子任务折叠到主会话中。「已报占用」表示近 30 分钟打开时曾遇到冲突。',
       '若 CLI 提示占用且标注「当前后台」，' + cliHint,
-      '「单独解锁」只退订一条空闲会话。普通连接需要重载窗口，会影响整个窗口。可运行「配置单会话解锁」启用可选启动器。',
+      '会话行的「单独解锁」只退订选中的空闲会话。旧连接未启用时，可等待写锁释放，或为下次启动配置。',
       '接管会先让你选择如何处理旧锁。等待释放会保留旧后台。连回原后台可在终端跟进任务。',
-      '中断只停止正在执行的一轮。终止后台会影响同一 PID 的全部会话和子任务。',
+      '中断任务只停止正在执行的一轮。整后台操作仅在 PID 分组中提供。「解锁整个后台」会重载本窗口，「终止整个后台」会停止其他后台的全部会话和子任务。',
       '「运行中」和「空闲」由后台实时报告。带「记录」或「上轮」的标签来自最近一轮任务，点击会话可查看来源与时间。'
     ].join('\n\n');
     const open = '打开后台总控';
@@ -350,7 +368,7 @@ function install(context, vscode, execFile) {
   register('watch', item => terminal(item.thread, true));
   register('copy', item => vscode.env.clipboard.writeText(item.thread.id));
   register('interrupt', item => change(item, interrupt));
-  register('stop', item => change(item, stop));
+  register('stop', groupCommand('stoppable', item => change(item, stop)));
 
   function autoRefresh() {
     if (!busy && (activeChat() || view.visible || codexViews.some(v => v.visible) || panel.visible)) refresh().catch(() => {}); // Errors are displayed in the view.

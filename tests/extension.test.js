@@ -125,3 +125,80 @@ test('VS Code commands launch terminals directly and require both active-stop co
       ['interrupt', 'first', '--pid', '42', '--start', '173', '--turn', 'turn-1', '--yes']
     ]);
   });
+
+test('tree and webviews reject mixed scopes and never reload from a single-row request',
+  { skip: process.platform !== 'linux' }, async t => {
+    const { install } = require('../extension/main');
+    const context = { subscriptions: [], asAbsolutePath: p => p };
+    t.after(() => context.subscriptions.forEach(d => d?.dispose?.()));
+    const handlers = {}, actions = [], errors = [], dialogs = [], messages = [];
+    let tree, receive;
+    const api = {
+      commands: {
+        registerCommand: (cmd, fn) => { handlers[cmd] = fn; },
+        executeCommand: cmd => { if (cmd !== 'setContext') actions.push(cmd); }
+      },
+      Uri: { joinPath: (_, name) => name },
+      ViewColumn: { Active: 1 },
+      workspace: { getConfiguration: () => ({ get: () => 'python3' }) },
+      TreeItem: class {}, ThemeIcon: class {}, TreeItemCollapsibleState: {}, EventEmitter: class { fire() {} },
+      window: {
+        createTreeView: (_, opts) => { tree = opts.treeDataProvider; return { onDidChangeVisibility() {} }; },
+        createWebviewPanel: () => ({
+          onDidDispose() {}, dispose() {},
+          webview: {
+            asWebviewUri: uri => uri, onDidReceiveMessage: fn => { receive = fn; },
+            postMessage: msg => messages.push(msg)
+          }
+        }),
+        onDidCloseTerminal() {},
+        showInformationMessage: (msg, opts, ...buttons) => { dialogs.push([msg, ...buttons]); },
+        showWarningMessage: async (msg, opts, button) => { dialogs.push([msg, button]); return button; },
+        showErrorMessage: msg => errors.push(msg)
+      }
+    };
+    const data = {
+      backends: [{ ...backend, kind: 'app-server', ppid: process.pid, bridge_pid: 0 }],
+      threads: [{ ...first, route: 'wait', status: 'unknown', source: 'history', last_status: 'idle' },
+        { ...second, conflict: false, last_status: 'active' }],
+      warnings: []
+    };
+    install(context, api, async (_, args) => {
+      if (args[2] === 'list') return { stdout: JSON.stringify(data) };
+      actions.push(args.slice(2));
+      return { stdout: 'ok' };
+    });
+    await handlers['codexHandoff.dashboard']();
+    await receive({ type: 'ready' });
+    const [group] = tree.getChildren(), [row] = group.children;
+    assert.equal(group.contextValue, 'localBackend');
+    assert.equal(row.contextValue, 'threadRelease');
+    assert.equal(row.command.command, 'codexHandoff.release');
+    const target = { pid: 42, start: 173 };
+    for (const type of ['releaseBackend', 'stop']) {
+      await handlers['codexHandoff.' + type](row);
+      await receive({ type, ...target, id: 'first' });
+    }
+    assert.equal(errors.length, 4);
+    assert(errors.every(msg => /PID 分组/.test(msg)));
+    assert.deepEqual(dialogs, []);
+    await handlers['codexHandoff.release'](row);
+    await receive({ type: 'release', id: 'first', ...target });
+    assert.equal(dialogs.length, 2);
+    for (const [msg, ...buttons] of dialogs) {
+      assert.match(msg, /单独解锁/);
+      assert.deepEqual(buttons, ['等待释放后在终端继续', '配置单会话解锁']);
+    }
+    assert.deepEqual(actions, []);
+    await handlers['codexHandoff.releaseBackend'](group);
+    await receive({ type: 'releaseBackend', ...target });
+    assert.equal(errors.length, 6);
+    assert(errors.slice(-2).every(msg => /已取消重载.*\n分析/.test(msg)));
+    data.backends[0].bridge_pid = 40;
+    Object.assign(data.threads[0], { source: 'app-server', status: 'idle' });
+    await receive({ type: 'refresh' });
+    assert.equal(messages.at(-1).snapshot.threads[0].canRelease, true);
+    await receive({ type: 'release', id: 'first', ...target });
+    assert.deepEqual(actions, [['release', 'first', '--pid', '42', '--start', '173', '--yes']]);
+    assert.equal(errors.length, 6);
+  });

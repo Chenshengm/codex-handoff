@@ -45,15 +45,17 @@ function identify(snapshot, hostPid) {
     b.isLocal = b.kind === 'app-server' && hostPid > 0 && (b.ppid === hostPid || b.host_pid === hostPid);
     b.agentCount = b.threads.filter(id => byId.get(id)?.agent).length;
     if (b.threads.some(id => byId.get(id)?.current)) b.protected = true;
+    b.canReleaseBackend = b.isLocal && !b.protected && b.threads.some(id => byId.has(id) && !byId.get(id).agent);
     if (b.isLocal || b.protected || b.threads.length === b.agentCount) b.stoppable = false;
   }
   for (const t of snapshot.threads) {
     const b = t.pids.length === 1 && byPid.get(t.pids[0]);
     t.isLocal = !!b?.isLocal;
     t.agentCount = counts.get(t.id) || 0;
-    t.canRelease = !!(t.conflict && t.isLocal && !t.current && !t.agent && !b.protected &&
-      b.threads.includes(t.id) && t.route === 'wait' && t.status !== 'active' && t.last_status !== 'active' &&
-      (!b.bridge_pid || (t.status === 'idle' && t.source === 'app-server')));
+    const localConflict = t.conflict === true && t.isLocal && !t.current && !t.agent && !b.protected &&
+      b.threads.includes(t.id) && t.route === 'wait' && t.status !== 'active' && t.last_status !== 'active';
+    t.canRelease = localConflict && b.bridge_pid > 0 && t.status === 'idle' && t.source === 'app-server';
+    t.needsBridge = localConflict && !b.bridge_pid;
     t.canTakeOver = !!(b && b.threads.includes(t.id) && !b.isLocal && !b.protected &&
       !t.current && !t.agent && ['wait', 'attach'].includes(t.route));
   }
@@ -102,7 +104,7 @@ function verifyOwner(expected, actual) {
   }
 }
 
-function createHandoff({ vscode, refresh, change, stop, terminal, delay = sleep }) {
+function createHandoff({ vscode, refresh, terminal, delay = sleep }) {
   const { window } = vscode;
 
   async function openEditor(id, verify) {
@@ -177,7 +179,7 @@ function createHandoff({ vscode, refresh, change, stop, terminal, delay = sleep 
       const snapshot = await refresh();
       const { thread, backend } = getTarget(snapshot, id);
       if (thread.current || backend?.isLocal || backend?.protected) {
-        window.showInformationMessage('此会话已由本窗口或当前后台持有，无需接管。要转到 CLI，请在任务完成后回总览，再到后台总控查看解除选项。');
+        window.showInformationMessage('此会话已由本窗口或当前后台持有，无需接管。要转到 CLI，请在任务完成后回总览，再到后台总控查看此会话的「单独解锁」选项。');
         return;
       }
       if (!backend) return await openEditor(id, false);
@@ -186,23 +188,17 @@ function createHandoff({ vscode, refresh, change, stop, terminal, delay = sleep 
 
       const info = describe(thread);
       const wait = '等待释放后接管';
-      const end = '结束旧后台并接管…';
       const attach = '连回原后台';
       const buttons = [wait];
       if (thread.route === 'attach') buttons.push(attach);
-      if (canStop(backend, new Map(snapshot.threads.map(t => [t.id, t])))) buttons.push(end);
       const detail = [info.title, id, '',
         `PID ${backend.pid} · ${info.state} · 共持有 ${backend.threads.length - backend.agentCount} 个主会话和 ${backend.agentCount} 个子任务`,
-        '等待时可在原窗口离开此会话。结束整个旧后台会影响它持有的所有会话。',
+        '请在原客户端释放此会话。影响整个后台的操作仅在 PID 分组上提供。',
         thread.route === 'attach' ? '要保留运行中的任务，可在终端连回原后台。' : ''
       ].filter((s, i) => s || i === 2).join('\n');
       const choice = await window.showWarningMessage('将此会话接管到当前 Codex 窗口？', { modal: true, detail }, ...buttons);
       if (choice === attach && buttons.includes(attach)) return terminal(thread);
-      if (choice === wait) {
-        if (!await waitForRelease(id, backend)) return;
-      } else if (choice === end && buttons.includes(end)) {
-        if (!await change({ backend }, stop)) return;
-      } else return;
+      if (choice !== wait || !await waitForRelease(id, backend)) return;
 
       // Never follow a lock that moved to a third backend during confirmation.
       const after = getTarget(await refresh(), id);

@@ -2,7 +2,7 @@
   "name": "codex-handoff",
   "displayName": "Codex Handoff",
   "description": "在 VS Code 中找到打开失败且仍被占用的 Codex 会话，查看写锁归属，接管会话或连回原后台。",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "publisher": "codex-handoff",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
@@ -169,7 +169,12 @@
       },
       {
         "command": "codexHandoff.release",
-        "title": "查看本窗口的解除占用选项…",
+        "title": "单独解锁这条会话…",
+        "category": "Codex Handoff"
+      },
+      {
+        "command": "codexHandoff.releaseBackend",
+        "title": "解锁整个后台并重载窗口…",
         "category": "Codex Handoff"
       },
       {
@@ -219,6 +224,10 @@
         },
         {
           "command": "codexHandoff.release",
+          "when": "false"
+        },
+        {
+          "command": "codexHandoff.releaseBackend",
           "when": "false"
         },
         {
@@ -308,6 +317,11 @@
           "command": "codexHandoff.release",
           "when": "view == codexHandoff.sessions && viewItem == threadRelease",
           "group": "navigation@0"
+        },
+        {
+          "command": "codexHandoff.releaseBackend",
+          "when": "view == codexHandoff.sessions && viewItem == localBackend",
+          "group": "terminate"
         },
         {
           "command": "codexHandoff.detail",

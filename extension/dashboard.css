@@ -129,7 +129,7 @@ section { border: 1px solid var(--line); border-radius: 9px; }
 .action { font-size: .96em; }
 .handoff, .release { background: var(--vscode-button-background, #1470bd); color: var(--vscode-button-foreground, white); }
 .handoff:not(:disabled):hover, .release:not(:disabled):hover { background: var(--vscode-button-hoverBackground, #1363a6); }
-.reload { color: var(--amber); border-color: color-mix(in srgb, currentColor 35%, transparent); }
+.releaseBackend { color: var(--amber); border-color: color-mix(in srgb, currentColor 35%, transparent); }
 .stop { color: var(--danger); border-color: color-mix(in srgb, currentColor 35%, transparent); }
 .interrupt { color: var(--danger); }
 .copy { color: var(--muted); padding: 2px; }

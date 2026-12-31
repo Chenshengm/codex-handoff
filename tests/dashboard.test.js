@@ -104,16 +104,42 @@ test('client, owner and task badges are searchable together', () => {
   assert.deepEqual(groups(data, '桌面端', 'all'), []);
 });
 
-test('release requires explicit host permission for a local, non-current, conflicted main thread', () => {
+test('the same row action offers single-session release or setup without widening the scope', () => {
   const ready = { ...local, canRelease: true };
-  assert.deepEqual(actions(ready, here), ['release', 'copy']);
-  assert.deepEqual(actions(ready, { ...here, bridge_pid: 321 }), ['release', 'copy']);
-  for (const t of [{ current: true }, { status: 'active' }, { agent: true }, { route: 'blocked' },
-    { canRelease: false }, { conflict: false }, { pids: [11, 22] }]) {
-    assert.deepEqual(actions({ ...ready, ...t }, here), ['copy']);
+  const unconfigured = { ...local, status: 'unknown', source: 'history', needsBridge: true };
+  const enabled = { ...here, bridge_pid: 321 };
+  for (const [thread, backend] of [[ready, enabled], [unconfigured, here]]) {
+    assert.deepEqual(actions(thread, { ...backend, canReleaseBackend: true }), ['release', 'copy']);
+    for (const t of [{ current: true }, { status: 'active' }, { last_status: 'active' }, { agent: true },
+      { route: 'blocked' }, { canRelease: false, needsBridge: false }, { conflict: false }, { pids: [11, 22] }]) {
+      assert.deepEqual(actions({ ...thread, ...t }, backend), ['copy']);
+    }
+    for (const b of [null, remote, { ...backend, protected: true }, { ...backend, isLocal: false }]) {
+      assert.deepEqual(actions(thread, b), ['copy']);
+    }
   }
-  for (const b of [null, remote, { ...here, protected: true }, { ...here, isLocal: false }]) {
-    assert.deepEqual(actions(ready, b), ['copy']);
+  assert.deepEqual(actions(ready, here), ['copy']);
+  assert.deepEqual(actions(unconfigured, enabled), ['copy']);
+  assert.deepEqual(actions({ ...ready, source: 'history' }, enabled), ['copy']);
+});
+
+test('only the verified local PID header offers backend release and filtering preserves its full scope', () => {
+  const b = { ...here, canReleaseBackend: true, threads: ['d', 'f'], agentCount: 2 };
+  const sibling = { ...local, id: 'f', conflict: false, status: 'active' };
+  const data = { threads: [local, sibling], backends: [b] };
+  const [group] = groups(data, '');
+  assert.deepEqual(group.rows, [local]);
+  assert.equal(group.total, 2);
+  assert.equal(group.backend.agentCount, 2);
+  assert.equal(group.canReleaseBackend, true);
+  assert.equal(group.canStop, false);
+  assert.deepEqual(actions(local, b), ['copy']);
+  for (const change of [{ protected: true }, { isLocal: false }, { canReleaseBackend: false },
+    { threads: ['d', 'f', 'missing'] }]) {
+    assert.equal(groups({ ...data, backends: [{ ...b, ...change }] }, '', 'all')[0].canReleaseBackend, false);
+  }
+  for (const change of [{ current: true }, { route: 'blocked' }, { pids: [22, 23] }]) {
+    assert.equal(groups({ ...data, threads: [local, { ...sibling, ...change }] }, '')[0].canReleaseBackend, false);
   }
 });
 

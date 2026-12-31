@@ -119,7 +119,7 @@ async function configure(context, vscode) {
     '将修改官方扩展的开发设置 chatgpt.cliExecutable。此全局设置会影响其他窗口和远程主机。在无法访问以下路径的环境中，Codex 可能无法启动。',
     launcher,
     '启动器需要 Python 3.10+，在本机转发标准输入输出（stdio），不会将对话写入文件。仅此模式将退订后的空闲卸载等待调为 1 秒。',
-    '重载窗口后生效。请等任务完成再重载。再次运行此命令可撤销，卸载扩展前请先撤销。'
+    '下次启动 Codex 后台时生效。请等本窗口所有会话和子任务结束后再重载窗口。再次运行此命令可撤销，卸载扩展前请先撤销。'
   ].join('\n\n');
   const choice = await window.showWarningMessage('配置单会话解锁', { modal: true, detail },
     enable, ...(enabled ? [disable] : []));
@@ -143,7 +143,7 @@ async function configure(context, vscode) {
     }
   } else return;
   window.showInformationMessage('已' + (choice === disable ? '撤销设置' : enable) +
-    '。请等当前任务完成，再执行「开发人员: 重新加载窗口」使更改生效。');
+    '。下次启动 Codex 后台时生效。请等本窗口所有会话和子任务结束后再重载窗口。');
 }
 
 module.exports = { configure };
