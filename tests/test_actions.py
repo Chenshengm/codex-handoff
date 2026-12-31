@@ -90,6 +90,23 @@ class Actions(unittest.TestCase):
             self.stop()
         self._signal.assert_not_called()
 
+    def test_hidden_agent_with_unfinished_history_still_requires_active_permission(self):
+        t = self.inspect.return_value.thread(B)
+        t.agent, t.status, t.source, t.last_status = True, "unknown", "rollout", "active"
+        with self.assertRaisesRegex(RuntimeError, "allow-active"):
+            self.stop(allow_unknown=True)
+        self._signal.assert_not_called()
+
+    def test_protected_backend_and_child_threads_cannot_be_interrupted(self):
+        self.inspect.return_value.backend(77).protected = True
+        with self.assertRaises(RuntimeError):
+            api.interrupt(self.home, A, yes=True)
+        self.inspect.return_value = report()
+        self.inspect.return_value.thread(A).agent = True
+        with self.assertRaises(RuntimeError):
+            api.interrupt(self.home, A, yes=True)
+        self.scan.assert_not_called()
+
     def test_refuse_to_interrupt_a_new_owner_or_turn(self):
         for expected in ({"start": 124}, {"expected_pid": 88}, {"turn": "outdated"}):
             with self.assertRaisesRegex(RuntimeError, "已变化"):

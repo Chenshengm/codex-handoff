@@ -109,4 +109,38 @@ class BackendTests(unittest.TestCase):
     def test_legacy_list_cannot_interrupt(self):
         parsed = cli.parser().parse_args(cli._legacy(["--thread", A, "--list"]))
         self.assertEqual(parsed.command, "list")
-        self.assertEqual(cli._legacy([]), ["list", "--locked"])
+        self.assertEqual(cli._legacy([]), ["list", "--conflicts"])
+
+    def test_failed_resume_requires_a_different_live_writer(self):
+        self.assertFalse(self.build().thread(A).conflict)
+        for attempts, expected in (({A: [99]}, True), ({A: [77]}, False), ({B: [99]}, False),
+                                   ({A: [99, 77]}, True), ({A: [77, 99]}, False)):
+            with patch.object(backend, "recent_conflicts", return_value=attempts):
+                self.assertEqual(self.build().thread(A).conflict, expected)
+        with patch.object(backend, "recent_conflicts", return_value={A: [99]}):
+            self.snapshot.holders[A].append(78)
+            self.assertFalse(self.build().thread(A).conflict)
+            self.snapshot.holders.clear()
+            self.assertFalse(self.build().thread(A).conflict)
+
+    def test_sidebar_and_cli_keep_agent_locks_out_of_conflicts_and_preserve_raw_ids(self):
+        self.snapshot.holders[B] = [77]
+        entries = {A: Entry(A, "shared"), B: Entry(B, "shared", agent=True, parent=A, root=A)}
+        with patch.object(backend, "recent_conflicts", return_value={A: [99], B: [99]}), \
+                patch.object(backend, "catalog", return_value=(entries, [])), \
+                patch.object(backend, "estimate", return_value=("active", "rollout")):
+            report = self.build()
+        self.assertEqual([t.id for t in report.threads if t.conflict], [A])
+        self.assertEqual(report.backend(77).threads, [A, B])
+        self.assertTrue(report.thread(B).agent)
+        self.assertEqual(report.thread(B).root, A)
+        self.assertEqual(report.thread(A).status, "unknown")
+        self.assertEqual(report.thread(A).last_status, "active")
+        with patch.object(cli, "inspect", return_value=report), patch("builtins.print") as output:
+            cli.listing(self.home, cli.parser().parse_args(cli._legacy([])))
+        text = " ".join(c.args[0] for c in output.call_args_list)
+        self.assertEqual(text.count("shared"), 1)
+        self.assertIn("1 个子任务", text)
+        self.assertIn("按 R", text)
+        self.assertNotIn(B, text)
+        self.assertNotIn("运行中", text)

@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from .catalog import ID, Entry, catalog, estimate
+from .conflicts import recent_conflicts
 from .rpc import Client
 from .scan import Process, Snapshot, scan
 
@@ -23,6 +24,11 @@ class Thread:
     route: str
     current: bool
     turn: str = ""
+    agent: bool = False
+    parent: str = ""
+    root: str = ""
+    conflict: bool = False
+    last_status: str = "unknown"
 
 
 @dataclass
@@ -144,7 +150,7 @@ def inspect(home: Path, *, limit: int | None = 80, target: str = "") -> Report:
 
 def build(home: Path, snapshot: Snapshot, *, limit: int | None, target: str = "") -> Report:
     holders = snapshot.holders
-    entries, notes = catalog(home)
+    entries, notes = catalog(home, locked=set(holders))
     current = os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_SESSION_ID")
     report = Report([], [], snapshot.warnings + notes)
     live, turns = {}, {}
@@ -176,6 +182,7 @@ def build(home: Path, snapshot: Snapshot, *, limit: int | None, target: str = ""
                 report.warnings.append(f"PID {pid} 的 Unix 接口不可用，已保留原后台。")
         report.backends.append(Backend(pid, p.start, p.kind, protected, threads, safe, transport, p.ppid))
 
+    attempts = recent_conflicts(home) if holders else {}
     recent = sorted((e for e in entries.values() if e.id not in holders and not e.agent),
                     key=lambda e: -e.updated)
     wanted = list(holders) + [e.id for e in recent[:limit]]
@@ -184,11 +191,13 @@ def build(home: Path, snapshot: Snapshot, *, limit: int | None, target: str = ""
     for tid in wanted:
         entry = entries.get(tid, Entry(tid))
         pids = holders.get(tid, [])
-        status, source = "unknown", "unknown"
+        status, source, last_status = "unknown", "unknown", "unknown"
         if tid in live and pids[0] in report.endpoints:
             status, source = live[tid], "app-server"
         elif pids:
-            status, source = estimate(home, entry)
+            # A lifecycle record may be stale. Keep it as a safety hint for
+            # destructive actions, never as the current state of a running task.
+            last_status, source = estimate(home, entry)
         if (not ID.fullmatch(tid) or snapshot.warnings or len(pids) > 1 or
                 (pids and pids[0] not in snapshot.processes)):
             route = "blocked"
@@ -198,6 +207,13 @@ def build(home: Path, snapshot: Snapshot, *, limit: int | None, target: str = ""
             route = "attach"
         else:
             route = "wait"
-        report.threads.append(Thread(tid, entry.title or tid, entry.cwd, entry.updated,
-                                     status, source, pids, route, tid == current, turns.get(tid, "")))
+        # A failed resume alone is historical. A writer alone is normal. Require
+        # both for the same main thread, excluding a successful retry by the last requester.
+        failed = attempts.get(tid.lower(), [])
+        conflict = bool(failed and not entry.agent and route in {"attach", "wait"}
+                        and pids[0] != failed[0])
+        report.threads.append(Thread(
+            tid, entry.title or tid, entry.cwd, entry.updated, status, source, pids, route,
+            tid == current, turns.get(tid, ""), agent=entry.agent, parent=entry.parent,
+            root=entry.root, conflict=conflict, last_status=last_status))
     return report

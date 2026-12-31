@@ -23,18 +23,21 @@ def confirm(question: str) -> bool:
 
 
 def state(t: Thread) -> str:
-    label = {"active": "运行中", "idle": "空闲"}.get(t.status, "状态未知")
-    return label + ("（推测）" if t.source in {"history", "rollout"} else "")
+    if t.source != "app-server":
+        return "未核实"
+    return {"active": "运行中", "idle": "空闲"}.get(t.status, "未核实")
 
 
 def interrupt(home: Path, tid: str, *, yes: bool, expected_pid: int | None = None,
               start: int | None = None, turn: str | None = None) -> str:
     report = inspect(home, limit=0, target=tid)
     t = report.thread(tid)
-    if t.current or t.route == "blocked" or len(t.pids) != 1:
-        raise RuntimeError("当前会话受保护或无法确认唯一持锁后台，未中断。")
+    if t.current or t.agent or t.route == "blocked" or len(t.pids) != 1:
+        raise RuntimeError("当前会话、子任务受保护或无法确认唯一持锁后台，未中断。")
     pid = t.pids[0]
     backend = report.backend(pid)
+    if backend.protected:
+        raise RuntimeError("当前后台受保护，未中断。")
     if ((expected_pid is not None and expected_pid != pid) or
             (start is not None and start != backend.start) or (turn is not None and turn != t.turn)):
         raise RuntimeError("后台或任务已变化，请刷新后重试。")
@@ -71,8 +74,9 @@ def _validate(report: Report, pid: int, start: int | None, expected: set[str] | 
         raise RuntimeError("PID 已被复用，未发送信号。")
     if expected is not None and expected != set(b.threads):
         raise RuntimeError("共享会话列表已变化，请重新检查。")
-    if not allow_active and any(report.thread(tid).status == "active" for tid in b.threads):
-        raise RuntimeError("检测到运行中的任务。请等待，或确认可中断所有任务后显式使用 --allow-active。")
+    if not allow_active and any("active" in (t.status, t.last_status)
+                                for t in (report.thread(tid) for tid in b.threads)):
+        raise RuntimeError("后台报告有任务运行，或最近记录仅显示任务开始。确认可中断后显式使用 --allow-active。")
     if not allow_unknown and any(report.thread(tid).source != "app-server" or
                                  report.thread(tid).status == "unknown" for tid in b.threads):
         raise RuntimeError("后台有任务状态无法实时核实，确认可中断后显式使用 --allow-unknown。")
@@ -132,7 +136,7 @@ def stop(home: Path, pid: int, *, start: int | None = None, expected: set[str] |
     if not yes:
         for tid in b.threads:
             t = initial.thread(tid)
-            print(f"  {tid}  {state(t)}  {t.title}", flush=True)
+            print(f"  {tid}  {state(t)}  {'子任务' if t.agent else t.title}", flush=True)
         if not allow_unknown and any(initial.thread(tid).source != "app-server" or
                                      initial.thread(tid).status == "unknown" for tid in b.threads):
             if not confirm("至少一个任务的实时状态无法核实，仍要继续？"):

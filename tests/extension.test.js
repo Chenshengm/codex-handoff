@@ -4,8 +4,8 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { clean, describe, terminalArgs, canStop, stopPlan } = require('../extension/model');
 
-const first = { id: 'first', title: '模型训练', pids: [42], route: 'attach', status: 'active', source: 'app-server' };
-const second = { id: 'second', title: '分析', pids: [42], route: 'wait', status: 'unknown' };
+const first = { id: 'first', turn: 'turn-1', conflict: true, title: '模型训练', pids: [42], route: 'attach', status: 'active', source: 'app-server' };
+const second = { id: 'second', conflict: true, title: '分析', pids: [42], route: 'wait', status: 'unknown' };
 const backend = { pid: 42, start: 173, threads: ['first', 'second'], stoppable: true };
 const snapshot = { threads: [first, second], backends: [backend] };
 
@@ -21,17 +21,17 @@ test('open, wait, watch and blocked routes never imply termination', () => {
 
 test('distinguishes estimates from live status and removes misleading control characters', () => {
   assert.equal(describe(first).state, '运行中');
-  assert.equal(describe(second).state, '状态未知');
+  assert.equal(describe(second).state, '未核实');
   for (const source of ['rollout', 'history']) {
-    assert.match(describe({ ...first, source }).state, /推测/);
+    assert.equal(describe({ ...first, source }).state, '未核实');
   }
   assert.equal(clean(' A\n\tB\u202e$(play) '), 'A B ＄(play)');
 });
 
-test('only a single known owner with a possible running turn gets an interrupt action', () => {
+test('only a verified external owner with a known running turn gets an interrupt action', () => {
   assert.equal(describe(first).contextValue, 'threadOpenInterrupt');
-  assert.equal(describe(second).contextValue, 'threadWaitInterrupt');
-  for (const override of [{ current: true }, { pids: [] }, { pids: [42, 43] }, { status: 'idle' }, { route: 'blocked' }]) {
+  assert.equal(describe(second).contextValue, 'threadWait');
+  for (const override of [{ current: true }, { isLocal: true }, { agent: true }, { turn: '' }, { source: 'rollout' }, { pids: [] }, { pids: [42, 43] }, { status: 'idle' }, { route: 'blocked' }]) {
     assert.equal(describe({ ...first, ...override }).interrupt, false);
   }
 });
@@ -122,6 +122,6 @@ test('VS Code commands launch terminals directly and require both active-stop co
     assert.deepEqual(errors, []);
     assert.deepEqual(writes, [
       ['stop', '42', '--start', '173', '--expect', 'first,second', '--yes', '--allow-active', '--allow-unknown'],
-      ['interrupt', 'first', '--pid', '42', '--start', '173', '--turn', '', '--yes']
+      ['interrupt', 'first', '--pid', '42', '--start', '173', '--turn', 'turn-1', '--yes']
     ]);
   });

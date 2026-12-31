@@ -35,18 +35,49 @@ function within(folder, cwd) {
 function identify(snapshot, hostPid) {
   // The stdio server launched by Codex is a child of this extension host.
   // A daemon reached through an SSH proxy has no such parent relationship.
+  const byId = new Map(snapshot.threads.map(t => [t.id, t]));
+  const byPid = new Map(snapshot.backends.map(b => [b.pid, b]));
+  const counts = new Map();
+  for (const t of snapshot.threads) {
+    if (t.agent && t.root && t.pids.length) counts.set(t.root, (counts.get(t.root) || 0) + 1);
+  }
   for (const b of snapshot.backends) {
     b.isLocal = b.kind === 'app-server' && b.ppid === hostPid;
-    if (b.isLocal) b.stoppable = false;
+    b.agentCount = b.threads.filter(id => byId.get(id)?.agent).length;
+    if (b.threads.some(id => byId.get(id)?.current)) b.protected = true;
+    if (b.isLocal || b.protected || b.threads.length === b.agentCount) b.stoppable = false;
   }
   for (const t of snapshot.threads) {
-    t.isLocal = t.pids.length === 1 && snapshot.backends.some(b => b.pid === t.pids[0] && b.isLocal);
+    const b = t.pids.length === 1 && byPid.get(t.pids[0]);
+    t.isLocal = !!b?.isLocal;
+    t.agentCount = counts.get(t.id) || 0;
+    t.canTakeOver = !!(b && b.threads.includes(t.id) && !b.isLocal && !b.protected &&
+      !t.current && !t.agent && ['wait', 'attach'].includes(t.route));
   }
   return snapshot;
 }
 
+// Fold children only in the presentation layer. Keep the complete set of
+// writer IDs in the host for stop confirmation and the final --expect check.
+function dashboardSnapshot(snapshot) {
+  const byId = new Map(snapshot.threads.map(t => [t.id, t]));
+  return {
+    threads: snapshot.threads.filter(t => !t.agent && t.pids.length),
+    backends: snapshot.backends.map(b => ({
+      ...b, stoppable: canStop(b, byId), threads: b.threads.filter(id => !byId.get(id)?.agent)
+    })),
+    warnings: snapshot.warnings
+  };
+}
+
+function conflicts(snapshot) {
+  return snapshot.threads.filter(t => t.conflict && !t.agent && (t.canTakeOver || t.isLocal))
+    .sort((a, b) => Number(a.isLocal) - Number(b.isLocal) || b.updated - a.updated);
+}
+
 function getTarget(snapshot, id) {
   const thread = snapshot.threads.find(t => t.id === id);
+  if (thread?.agent) throw new Error('这是子任务，请在主会话中继续。');
   if (!thread || thread.route === 'blocked' || thread.pids.length > 1) {
     throw new Error('会话不可见或写锁归属不明确，请刷新总控检查。');
   }
@@ -89,18 +120,18 @@ function createHandoff({ vscode, refresh, change, stop, terminal, delay = sleep 
 
   async function pickLocked(folder) {
     const snapshot = await refresh();
-    const options = snapshot.threads.filter(t => t.pids.length && within(folder, t.cwd))
-      .sort((a, b) => Number(a.isLocal) - Number(b.isLocal) || b.updated - a.updated)
+    const options = snapshot.threads.filter(t => t.canTakeOver && within(folder, t.cwd))
+      .sort((a, b) => Number(!!b.conflict) - Number(!!a.conflict) || b.updated - a.updated)
       .map(t => {
         const info = describe(t);
-        return { label: info.title, description: info.owner + ' · ' + info.state + (t.isLocal ? ' · 当前窗口' : ''),
+        return { label: info.title, description: info.owner + (t.conflict ? ' · 近期报过占用' : ' · 仅持锁') + ' · ' + info.state,
           detail: clean(t.cwd) + '  ' + t.id, thread: t, backend: snapshot.backends.find(b => b.pid === t.pids[0]) };
       });
     if (!options.length) {
-      window.showInformationMessage(snapshot.warnings.join('\n') || (folder ? '此目录及其子目录中没有持锁会话。' : '未发现持锁会话。'));
+      window.showInformationMessage(snapshot.warnings.join('\n') || (folder ? '此目录下没有其他客户端持锁的主会话。' : '没有其他客户端持锁的主会话。本窗口占用时，请在后台总控查看处理步骤。'));
       return;
     }
-    const item = await window.showQuickPick(options, { title: '接管到当前 Codex 窗口',
+    const item = await window.showQuickPick(options, { title: '其他客户端持锁的主会话 · 近期打开失败的排在最前',
       placeHolder: '选择目标会话，可搜索标题、项目目录、PID 或 UUID', matchOnDescription: true, matchOnDetail: true });
     if (item) return takeover(item);
   }
@@ -135,7 +166,12 @@ function createHandoff({ vscode, refresh, change, stop, terminal, delay = sleep 
       await codex.activate();
       const snapshot = await refresh();
       const { thread, backend } = getTarget(snapshot, id);
-      if (!backend || backend.isLocal) return await openEditor(id, false);
+      if (thread.current || backend?.isLocal || backend?.protected) {
+        window.showInformationMessage('此会话已由本窗口或当前后台持有，无需接管。要转到 CLI，请等任务完成，回到聊天总览或关闭会话标签，释放后按 R。');
+        return;
+      }
+      if (!backend) return await openEditor(id, false);
+      if (!thread.canTakeOver) throw new Error('未能确认可接管的其他后台。');
       if (item?.thread) verifyOwner(item.backend, backend);
 
       const info = describe(thread);
@@ -146,7 +182,7 @@ function createHandoff({ vscode, refresh, change, stop, terminal, delay = sleep 
       if (thread.route === 'attach') buttons.push(attach);
       if (canStop(backend, new Map(snapshot.threads.map(t => [t.id, t])))) buttons.push(end);
       const detail = [info.title, id, '',
-        `PID ${backend.pid} · ${info.state} · 共持有 ${backend.threads.length} 个会话`,
+        `PID ${backend.pid} · ${info.state} · 共持有 ${backend.threads.length - backend.agentCount} 个主会话和 ${backend.agentCount} 个子任务`,
         '等待时可在原窗口离开此会话。结束整个旧后台会影响它持有的所有会话。',
         thread.route === 'attach' ? '要保留运行中的任务，可在终端连回原后台。' : ''
       ].filter((s, i) => s || i === 2).join('\n');
@@ -163,7 +199,7 @@ function createHandoff({ vscode, refresh, change, stop, terminal, delay = sleep 
       if (after.backend && !after.backend.isLocal) {
         throw new Error(`当前写锁属于 PID ${after.backend.pid}，已暂停接管。请在总控中复查。`);
       }
-      await openEditor(id, true);
+      await openEditor(id, !after.backend?.isLocal);
     } finally {
       pending.delete(id);
     }
@@ -172,4 +208,4 @@ function createHandoff({ vscode, refresh, change, stop, terminal, delay = sleep 
   return { takeover, pickLocked };
 }
 
-module.exports = { createHandoff, conversationId, editorTarget, identify, within, getTarget };
+module.exports = { createHandoff, conversationId, editorTarget, identify, dashboardSnapshot, conflicts, within, getTarget };

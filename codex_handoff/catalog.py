@@ -21,6 +21,12 @@ class Entry:
     updated: int = 0
     path: str = ""
     agent: bool = False
+    parent: str = ""
+    root: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.agent:
+            self.root = self.id
 
 
 def clean(value: str, length: int = 140) -> str:
@@ -38,25 +44,105 @@ def _readonly(path: Path):
     return closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.5))
 
 
-def catalog(home: Path) -> tuple[dict[str, Entry], list[str]]:
+def _agent_source(source: object) -> tuple[bool, str]:
+    if isinstance(source, str):
+        if source.lower() == "subagent":
+            return True, ""
+        if not source.lstrip().startswith("{"):
+            return False, ""
+        try:
+            source = json.loads(source)
+        except (ValueError, RecursionError):
+            return False, ""
+    if not isinstance(source, dict) or not ("subagent" in source or "subAgent" in source):
+        return False, ""
+    info = source.get("subagent", source.get("subAgent"))
+    if isinstance(info, dict):
+        spawn = info.get("thread_spawn", info.get("threadSpawn", info))
+        if isinstance(spawn, dict):
+            parent = spawn.get("parent_thread_id", spawn.get("parentThreadId"))
+            return True, parent if isinstance(parent, str) else ""
+    return True, ""
+
+
+def _families(entries: dict[str, Entry], parents: dict[str, set[str]]) -> None:
+    # Keep unresolved children distinct. Titles, paths and shared PIDs are not ancestry.
+    links = {tid: next(iter(ids)) if len(ids) == 1 else "" for tid, ids in parents.items()}
+    roots = {tid: tid for tid, entry in entries.items() if not entry.agent and tid not in links}
+    for tid, entry in entries.items():
+        if tid in links:
+            entry.agent = True
+            entry.parent = links[tid]
+        if entry.agent:
+            chain = set()
+            node = tid
+            while node in links and node not in roots and node not in chain:
+                chain.add(node)
+                node = links[node]
+            entry.root = roots.get(node, "")
+            roots.update(dict.fromkeys(chain, entry.root))
+
+
+def _threads(con: sqlite3.Connection, locked: set[str]) -> dict[str, Entry]:
+    entries, archived = {}, set()
+    parents: dict[str, set[str]] = {}
+
+    def link(child: object, parent: object) -> None:
+        if (isinstance(child, str) and ID.fullmatch(child)
+                and isinstance(parent, str) and ID.fullmatch(parent)):
+            parents.setdefault(child, set()).add(parent)
+
+    # Keep the thread rows and spawn edges in the same read-only snapshot.
+    con.execute("BEGIN")
+    columns = {r[1] for r in con.execute("PRAGMA table_info(threads)")}
+    if "id" not in columns:
+        raise sqlite3.DatabaseError("缺少 threads.id")
+    fields = ("id", "name", "title", "cwd", "updated_at", "rollout_path", "archived",
+              "source", "thread_source", "agent_path", "agent_nickname", "agent_role",
+              "parent_thread_id", "attached_thread_parent_id")
+    select = ", ".join(k if k in columns else "NULL" for k in fields)
+    for row in con.execute("SELECT " + select + " FROM threads"):
+        (tid, name, title, cwd, ts, path, hidden, source, thread_source, agent_path,
+         nickname, role, parent, attached) = row
+        if not isinstance(tid, str) or not ID.fullmatch(tid):
+            continue
+        agent, spawn = _agent_source(source)
+        internal, origin = _agent_source(thread_source)
+        agent = bool(agent or internal or nickname or role
+                     or (agent_path and agent_path != "/root"))
+        link(tid, spawn)
+        link(tid, origin)
+        link(tid, parent)
+        if agent:
+            link(tid, attached)
+        if hidden and hidden != "0":
+            archived.add(tid)
+            entries[tid] = Entry(tid, agent=agent)
+        else:
+            entries[tid] = Entry(tid, clean(str(name or title or "")), str(cwd or ""),
+                                 int(ts or 0), str(path or ""), agent)
+    columns = {r[1] for r in con.execute("PRAGMA table_info(thread_spawn_edges)")}
+    for child, parent in (("child_thread_id", "parent_thread_id"), ("child_id", "parent_id")):
+        if {child, parent} <= columns:
+            for row in con.execute(f"SELECT {child}, {parent} FROM thread_spawn_edges"):
+                link(*row)
+            break
+    # A still-locked child may have been archived or removed from the thread
+    # table before the server releases its writer. Preserve its role, not its title.
+    for tid in locked.intersection(parents):
+        entries.setdefault(tid, Entry(tid))
+    # Archived ancestors and edges through missing intermediate rows still identify a root.
+    _families(entries, parents)
+    return {tid: entry for tid, entry in entries.items() if tid not in archived or tid in locked}
+
+
+def catalog(home: Path, *, locked: set[str] | None = None) -> tuple[dict[str, Entry], list[str]]:
     entries, warnings = {}, []
     db = _database(home, "state")
     if db:
         try:
             with _readonly(db) as con:
-                columns = {r[1] for r in con.execute("PRAGMA table_info(threads)")}
-                if "id" not in columns:
-                    raise sqlite3.DatabaseError("缺少 threads.id")
-                fields = ["id", "name", "title", "cwd", "updated_at", "rollout_path", "source"]
-                select = ", ".join(k if k in columns else "NULL" for k in fields)
-                where = " WHERE archived=0" if "archived" in columns else ""
-                for tid, name, title, cwd, ts, path, source in con.execute("SELECT " + select + " FROM threads" + where):
-                    if not isinstance(tid, str) or not ID.fullmatch(tid):
-                        continue
-                    agent = "subagent" in str(source).lower()
-                    entries[tid] = Entry(tid, clean(str(name or title or "")), str(cwd or ""),
-                                         int(ts or 0), str(path or ""), agent)
-            return entries, warnings
+                return _threads(con, locked or set()), warnings
         except (sqlite3.Error, ValueError, OSError) as exc:
             warnings.append(f"会话数据库读取不完整，尝试读取会话索引。{exc}")
     index = home / "session_index.jsonl"

@@ -5,64 +5,97 @@
 (() => {
   const clean = value => String(value || '').replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').trim();
   const locked = t => t.pids.length > 0;
-  const status = t => ['active', 'idle'].includes(t.status) ? t.status : 'unknown';
-  const estimated = t => locked(t) && status(t) !== 'unknown' && t.source !== 'app-server';
-  const states = { active: '运行中', idle: '空闲', unknown: '状态未知' };
+  const states = { active: '运行中', idle: '空闲', unknown: '未核实' };
+  const status = t => t.source === 'app-server' && ['active', 'idle'].includes(t.status) ? t.status : 'unknown';
+  const owner = (t, b) => b && t.pids.length === 1 && t.pids[0] === b.pid;
+  const protectedOwner = (t, b) => t.current || t.isLocal || b.isLocal || b.protected;
+  const external = (t, b) => t.canTakeOver === true && owner(t, b) && !protectedOwner(t, b) &&
+    (t.route === 'attach' || t.route === 'wait');
+  const conflict = (t, b) => t.conflict === true && (external(t, b) || (owner(t, b) && b.isLocal));
+
+  function statusHint(t) {
+    if (!locked(t)) return '未发现此会话的写锁。';
+    if (status(t) !== 'unknown') return '由持锁后台实时报告。';
+    const last = ['rollout', 'history'].includes(t.source) && ({ active: '任务开始', idle: '任务结束' })[t.last_status];
+    return '未获得后台的实时状态。' + (last ? '最近记录为' + last + '。' : '');
+  }
+
+  // Never merge by title. List an ambiguous owner once, outside the PID groups.
+  function byBackend(snapshot) {
+    const remaining = new Map(snapshot.threads.filter(locked).map(t => [t.id, t]));
+    const result = snapshot.backends.map(b => {
+      const threads = [];
+      for (const id of b.threads) {
+        const t = remaining.get(id);
+        if (t && owner(t, b)) {
+          threads.push(t);
+          remaining.delete(id);
+        }
+      }
+      const canStop = b.stoppable === true && threads.length > 0 && threads.length === b.threads.length &&
+        threads.every(t => !protectedOwner(t, b) && t.route !== 'blocked');
+      return { key: `${b.pid}-${b.start}`, backend: b, threads, canStop };
+    });
+    result.push({ key: 'unresolved', backend: null, threads: [...remaining.values()] });
+    return result;
+  }
 
   function summarize(snapshot) {
-    const counts = { all: snapshot.backends.length, locked: 0, active: 0, idle: 0, unknown: 0, estimated: 0 };
-    for (const t of snapshot.threads.filter(locked)) {
-      counts.locked++;
-      counts[status(t)]++;
-      if (estimated(t)) counts.estimated++;
+    const counts = { conflict: 0, external: 0, all: snapshot.backends.length, active: 0, idle: 0, unknown: 0 };
+    for (const { backend, threads } of byBackend(snapshot)) {
+      for (const t of threads) {
+        if (external(t, backend)) counts.external++;
+        if (conflict(t, backend)) counts.conflict++;
+        counts[status(t)]++;
+      }
     }
     return counts;
   }
 
-  function groups(snapshot, query, filter) {
+  function groups(snapshot, query, filter = 'conflict') {
     const words = clean(query).toLowerCase().split(' ');
-    const byId = new Map(snapshot.threads.map(t => [t.id, t]));
-    const seen = new Set();
+    const matches = text => words.every(w => text.toLowerCase().includes(w));
     const result = [];
-    function add(key, backend, threads) {
+    for (const { key, backend, threads, canStop } of byBackend(snapshot)) {
       const label = backend ? `PID ${backend.pid} ${backend.kind} ${backend.transport} ${backend.isLocal ? '当前窗口' : ''}` : '';
-      const matches = text => words.every(w => text.toLowerCase().includes(w));
-      const rows = threads.filter(t =>
-        (filter === 'all' || (locked(t) && (filter === 'locked' || filter === status(t)))) &&
-        matches([label, t.title, t.cwd, t.id, t.pids.join(' ')].join(' ')));
+      const rows = threads.filter(t => {
+        if (filter === 'external' && !external(t, backend)) return false;
+        if (filter === 'conflict' && !conflict(t, backend)) return false;
+        if (Object.hasOwn(states, filter) && filter !== status(t)) return false;
+        return matches([label, t.title, t.cwd, t.id, t.pids.join(' ')].join(' '));
+      });
       if (rows.length || (backend && !threads.length && filter === 'all' && matches(label))) {
-        result.push({ key, backend, rows, total: threads.length });
+        result.push({ key, backend, rows, total: threads.length, canStop });
       }
     }
-    for (const b of snapshot.backends) {
-      const threads = b.threads.map(id => byId.get(id)).filter(Boolean);
-      threads.forEach(t => seen.add(t.id));
-      add(`${b.pid}-${b.start}`, b, threads);
-    }
-    add('unresolved', null, snapshot.threads.filter(t => locked(t) && !seen.has(t.id)));
-    add('history', null, snapshot.threads.filter(t => !locked(t)));
     return result;
   }
 
   function actions(t, b) {
-    if (t.route === 'blocked') return ['copy'];
-    if (!locked(t)) return t.route === 'resume' ? ['open', 'copy'] : ['copy'];
-    if (!b || t.pids.length !== 1 || t.pids[0] !== b.pid) return ['copy'];
-    const list = [b.isLocal || t.current ? 'open' : 'handoff'];
-    if (t.route === 'attach') list.push('attach');
-    if (!t.current && !(t.status === 'idle' && t.source === 'app-server')) list.push('interrupt');
+    if (!external(t, b)) return ['copy'];
+    const list = ['handoff'];
+    if (t.route === 'attach') {
+      list.push('attach');
+      if (status(t) === 'active' && t.turn) list.push('interrupt');
+    }
     return list.concat('copy');
   }
 
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { summarize, groups, actions };
+    module.exports = { summarize, groups, actions, statusHint };
     return;
   }
 
   const api = acquireVsCodeApi();
   const root = document.getElementById('app');
-  const labels = { open: '在 Codex 打开', handoff: '接管到此窗口', attach: '连回原后台',
+  const labels = { handoff: '接管到此窗口', attach: '连回原后台',
     interrupt: '中断任务', stop: '终止后台', copy: '复制会话 ID' };
+  const hints = {
+    handoff: '选择如何释放旧写锁，再在本窗口打开原会话。',
+    attach: '在终端连接原共享后台，让正在执行的任务继续运行。',
+    interrupt: '只请求中断当前一轮，保留后台。写锁仍可能存在。',
+    stop: '终止整个后台，包括此 PID 下所有会话和子任务。请先在旧窗口返回聊天总览。'
+  };
   const icons = {
     refresh: 'M20 10a8 8 0 1 0-2 8 M20 4v6h-6',
     copy: 'M8 8h12v13H8z M4 16V3h11',
@@ -100,14 +133,23 @@
   const updated = el('span', 'muted', '正在读取…');
   const refresh = button('刷新', 'secondary', 'refresh', () => api.postMessage({ type: 'refresh' }));
   refresh.prepend(icon('refresh'));
+  refresh.title = '重新检查写锁归属和任务状态。';
   header.append(el('h1', '', '后台总控'), updated, refresh);
   const stats = el('nav', 'stats');
   stats.setAttribute('aria-label', '按状态筛选会话');
-  const filters = { all: '全部后台', locked: '持锁会话', ...states };
+  const filters = { conflict: '最近遇到占用', external: '其他客户端占用', all: '全部后台', ...states };
+  const guides = {
+    conflict: '只显示最近 30 分钟内报过占用、现在仍有写锁的会话。',
+    external: '这些会话由其他客户端持有写锁。要在本窗口继续，请选择「接管到此窗口」。',
+    all: '按 PID 查看后台持有的主会话。子任务已合并，当前会话受保护。',
+    active: '仅显示后台实时确认正在运行的主会话。选择「连回原后台」可继续查看长任务。',
+    idle: '后台已确认空闲。这些会话仍有写锁，切换客户端时可能需要接管。',
+    unknown: '尚未获得后台的实时状态。只有写锁或历史记录，无法判定任务是否仍在运行。'
+  };
   const tabs = {};
   const saved = api.getState() || {};
-  let filter = Object.hasOwn(filters, saved.filter) ? saved.filter : 'all';
-  const folded = new Set(saved.folded || ['history']);
+  let filter = Object.hasOwn(filters, saved.filter) ? saved.filter : 'conflict';
+  const folded = new Set(saved.folded || []);
   function save() { api.setState({ filter, search: search.value, folded: [...folded] }); }
   for (const [key, title] of Object.entries(filters)) {
     const tab = button('', 'stat ' + key, key, () => {
@@ -115,6 +157,7 @@
       save();
       draw();
     });
+    tab.title = (key === 'all' ? '统计后台数。' : '统计符合条件的主会话数。') + guides[key];
     tabs[key] = el('strong', '', '–');
     tab.append(tabs[key], el('span', '', title));
     stats.append(tab);
@@ -129,12 +172,27 @@
   search.value = saved.search || '';
   search.addEventListener('input', () => { save(); draw(); });
   field.append(icon('search'), search);
-  const note = el('span', 'muted');
-  tools.append(field, note);
+  const note = el('p', 'guide');
+  note.setAttribute('aria-live', 'polite');
+  const help = el('details');
+  const summary = el('summary', '', '操作说明');
+  summary.title = '展开或收起按钮用途与状态说明。';
+  help.append(summary);
+  const descriptions = el('dl');
+  for (const [key, hint] of Object.entries(hints)) {
+    descriptions.append(el('dt', '', labels[key]), el('dd', '', hint));
+  }
+  descriptions.append(el('dt', '', 'PID'), el('dd', '', '后台进程编号。同一编号下的主会话和子任务共用一个后台。'),
+    el('dt', '', 'CLI 提示占用'), el('dd', '', '等任务完成，在持锁的 Codex 窗口返回聊天总览或关闭原会话标签，再到 CLI 按 R 重试。'),
+    el('dt', '', '顶部统计'), el('dd', '', '「全部后台」统计进程数，其余各项统计主会话数。搜索只筛选列表。'),
+    el('dt', '', '已报占用'), el('dd', '', '最近 30 分钟内有占用报错。锁图标只表示存在写锁。'),
+    el('dt', '', '未核实'), el('dd', '', '没有实时状态。悬停可查看最近记录，运行中和空闲的计数只含后台确认的主会话。'));
+  help.append(descriptions);
+  tools.append(field, help);
   const alert = el('div', 'warning');
   alert.setAttribute('role', 'alert');
   const list = el('div', 'list');
-  root.append(header, stats, tools, alert, list);
+  root.append(header, stats, note, tools, alert, list);
 
   let snapshot;
   let busy = false;
@@ -147,7 +205,7 @@
       [key, type, t?.id].join(':'), () => api.postMessage(payload));
     const target = t ? clean(t.title) || t.id : 'PID ' + b.pid;
     btn.setAttribute('aria-label', label + ' · ' + target);
-    btn.title = type === 'copy' ? label + ' · ' + t.id : label;
+    btn.title = type === 'copy' ? label + ' · ' + t.id : hints[type];
     if (type === 'copy') btn.append(icon('copy'));
     btn.disabled = busy && type !== 'copy';
     return btn;
@@ -158,23 +216,41 @@
     const info = el('div', 'info');
     const title = el('div', 'title', clean(t.title) || t.id);
     title.title = title.textContent + '\n' + t.id;
-    if (locked(t)) title.prepend(icon('lock'));
-    const path = el('div', 'path', clean(t.cwd) || t.id);
+    title.prepend(icon('lock'));
+    const meta = el('div', 'meta');
+    if (t.current) meta.append(el('span', 'local', '当前会话'));
+    if (t.conflict === true) {
+      const marker = el('span', 'reported', '已报占用');
+      marker.title = guides.conflict;
+      meta.append(marker);
+    }
+    if (t.agentCount > 0) {
+      const agents = el('span', 'agents', `${t.agentCount} 个子任务`);
+      agents.title = '子任务归入这条主会话，不单独列出。';
+      meta.append(agents);
+    }
+    const id = el('span', 'id', 'ID ' + t.id.slice(-8));
+    id.title = '会话 ID · ' + t.id;
+    const path = el('span', 'path', clean(t.cwd));
     path.title = path.textContent;
-    info.append(title, path);
-    const state = locked(t) ? status(t) : 'free';
-    const badge = el('span', 'state ' + state, states[state] || '未持锁');
-    if (estimated(t)) badge.append(' · 推测');
+    meta.append(id, path);
+    info.append(title, meta);
+    const state = status(t);
+    const badge = el('span', 'state ' + state, states[state]);
+    badge.title = statusHint(t);
     const controls = el('div', 'controls');
     for (const type of actions(t, b)) controls.append(action(type, key, b, t));
     item.append(info, badge, controls);
+    if (b?.isLocal && conflict(t, b)) {
+      item.append(el('div', 'retry', '本窗口持有写锁。请等任务完成，在 Codex 扩展返回聊天总览或关闭原会话标签，再到 CLI 按 R 重试。'));
+    }
     return item;
   }
 
-  function section({ key, backend: b, rows, total }) {
+  function section({ key, backend: b, rows, total, canStop }) {
     const panel = el('section');
     const heading = el('div', 'group');
-    const name = b ? 'PID ' + b.pid : key === 'history' ? '未发现写锁的会话' : '归属未核实';
+    const name = b ? 'PID ' + b.pid : '归属未核实';
     const toggle = button('', 'toggle', 'toggle:' + key, () => {
       if (folded.has(key)) folded.delete(key); else folded.add(key);
       save();
@@ -183,23 +259,30 @@
     const collapsed = folded.has(key) && !search.value.trim();
     toggle.setAttribute('aria-expanded', String(!collapsed));
     toggle.disabled = !rows.length || !!search.value.trim();
+    toggle.title = !rows.length ? '此后台未发现主会话写锁。' : search.value.trim() ?
+      '搜索时自动展开匹配的会话。' : (collapsed ? '展开这一组会话。' : '收起这一组会话。');
     toggle.append(icon('chevron'), el('strong', '', name));
     if (b) {
-      toggle.append(el('span', 'transport', [b.kind, b.transport].filter((s, i, a) => s && a.indexOf(s) === i).join(' · ')));
+      const transport = el('span', 'transport', [b.kind, b.transport].filter((s, i, a) => s && a.indexOf(s) === i).join(' · '));
+      transport.title = ({
+        stdio: '客户端独立启动的后台。要在别处继续，需先让原客户端释放写锁。',
+        unix: '通过本机套接字连接的后台。出现「连回原后台」时可在终端继续同一任务。',
+        cli: '命令行客户端持有写锁。请在原终端离开会话。'
+      })[b.transport] || '后台的连接方式。';
+      toggle.append(transport);
       if (b.isLocal) toggle.append(el('span', 'local', '当前窗口'));
       else if (b.protected) toggle.append(el('span', 'local', '受保护'));
     }
-    const count = b && total > 1 ? `${total} 个会话共享` : `${total} 个会话`;
-    toggle.append(el('span', 'muted', rows.length < total ? `${count} · 匹配 ${rows.length}` : count));
+    const count = `共 ${total} 个主会话`;
+    const agents = b?.agentCount > 0 ? ` · ${b.agentCount} 个子任务` : '';
+    const matched = rows.length < total ? ` · 匹配 ${rows.length}` : '';
+    toggle.append(el('span', 'muted', count + agents + matched));
     const title = el('h2');
     title.append(toggle);
     heading.append(title);
-    if (b) {
+    if (canStop) {
       const stop = action('stop', key, b);
-      if (b.isLocal || b.protected || !b.stoppable || !b.threads.length) {
-        stop.disabled = true;
-        stop.title = b.isLocal ? '当前窗口后台受保护' : '无持锁会话、后台受保护或无法确认全部影响范围';
-      }
+      stop.title = `影响全部 ${total} 个主会话${agents}。 ` + hints.stop;
       heading.append(stop);
     }
     panel.append(heading);
@@ -218,9 +301,28 @@
       n.textContent = counts[key];
       n.parentNode.setAttribute('aria-pressed', String(key === filter));
     }
-    note.textContent = counts.estimated ? `${counts.estimated} 个会话的状态根据记录推测` : '';
+    if (note.textContent !== guides[filter]) note.textContent = guides[filter];
     const panels = groups(snapshot, search.value, filter).map(section);
-    if (!panels.length) panels.push(el('p', 'empty', search.value || filter !== 'all' ? '没有匹配的会话或后台' : '暂无会话或后台'));
+    if (!panels.length) {
+      const empty = {
+        conflict: '未检测到近期报错且仍被占用的会话。',
+        external: '没有可接管的外部会话。当前窗口的会话可在「全部后台」查看。',
+        all: '暂无会话或后台'
+      };
+      const message = !search.value.trim() && empty[filter];
+      const feedback = el('div', 'empty', message || '没有匹配的会话或后台');
+      if (filter === 'conflict') {
+        const target = counts.external ? 'external' : 'all';
+        const go = button('查看' + filters[target], 'secondary', 'show:' + target, () => {
+          const tab = tabs[target].parentNode;
+          tab.click();
+          tab.focus();
+        });
+        go.title = guides[target];
+        feedback.append(el('p', '', 'CLI 提示占用时，请先在持锁的 Codex 扩展返回聊天总览或关闭原会话标签，再按 R 重试。'), go);
+      }
+      panels.push(feedback);
+    }
     const y = window.scrollY;
     const focus = list.contains(document.activeElement) && document.activeElement.dataset.key;
     list.replaceChildren(...panels);

@@ -2,8 +2,8 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { conversationId, editorTarget, identify, within, createHandoff } = require('../extension/handoff');
-const { canStop } = require('../extension/model');
+const { conversationId, editorTarget, identify, dashboardSnapshot, conflicts, within, createHandoff } = require('../extension/handoff');
+const { canStop, stopPlan } = require('../extension/model');
 
 const id = '11111111-2222-3333-4444-555555555555';
 const uri = { scheme: 'openai-codex', authority: 'route', path: '/local/' + id };
@@ -57,15 +57,16 @@ test('only native Codex local chat resources identify a target', () => {
   assert.equal(within('/work/a', '/work/a/../other'), false);
 });
 
-test('current host is protected and opens in the official editor without a stop prompt', async () => {
+test('current host shows only the retry instructions, a free conversation opens normally', async () => {
   const local = sample(200);
   assert.equal(local.backends[0].isLocal, true);
   assert.equal(canStop(local.backends[0], new Map([[id, local.threads[0]]])), false);
-  for (const snapshot of [local, sample()]) {
-    const { calls, service } = fixture([snapshot]);
-    await service.takeover(uri);
-    assert.deepEqual(calls, [['vscode.openWith', uri, editor, { preview: false, preserveFocus: false }]]);
-  }
+  const { calls, service } = fixture([local, sample()]);
+  await service.takeover(uri);
+  assert.deepEqual(calls.map(c => c[0]), ['info']);
+  assert.match(calls[0][1], /无需接管.*按 R/);
+  await service.takeover(uri);
+  assert.deepEqual(calls[1], ['vscode.openWith', uri, editor, { preview: false, preserveFocus: false }]);
 });
 
 test('an unspecified webview target always prompts instead of guessing from another tab', async () => {
@@ -124,4 +125,50 @@ test('chat body targets only one visible Codex custom editor, never a background
   window.tabGroups.all.push(group);
   assert.equal(editorTarget(window, { webviewId: editor }), undefined);
   assert.equal(editorTarget(window, uri), uri);
+});
+
+test('recent conflicts are distinct from locks and current sessions are protected even with another PPID', async () => {
+  const here = sample(200);
+  const current = sample(100);
+  current.threads[0].current = true;
+  identify(current, 20);
+  for (const data of [here, current]) {
+    assert.equal(data.threads[0].canTakeOver, false);
+    assert.equal(data.backends[0].stoppable, false);
+    assert.deepEqual(conflicts(data), []);
+    const { service, calls } = fixture([data]);
+    await service.pickLocked();
+    assert.deepEqual(calls.map(c => c[0]), ['info']);
+  }
+  const other = sample(100);
+  assert.deepEqual(conflicts(other), []);
+  other.threads[0].conflict = true;
+  here.threads[0].conflict = true;
+  assert.deepEqual(conflicts(other), other.threads);
+  assert.deepEqual(conflicts(here), here.threads);
+});
+
+test('child tasks are folded by ancestry only and remain protected during a stop', () => {
+  const data = sample(100);
+  const primary = data.threads[0];
+  const b = data.backends[0];
+  const child = { ...primary, id: 'child', root: id, agent: true, conflict: true,
+    last_status: 'active', status: 'unknown', source: 'rollout' };
+  const unrelated = { ...primary, id: 'same-title' };
+  data.threads.push(child, unrelated);
+  b.threads.push(child.id, unrelated.id);
+  identify(data, 20);
+  const view = dashboardSnapshot(data);
+  assert.equal(view.threads.length, 2);
+  assert.equal(view.threads[0].agentCount, 1);
+  assert.deepEqual(view.backends[0].threads, [id, unrelated.id]);
+  assert.equal(view.backends[0].agentCount, 1);
+  assert.equal(child.canTakeOver, false);
+  assert.deepEqual(conflicts(data), []);
+  const plan = stopPlan(b, data);
+  assert.equal(plan.active, 1);
+  assert.equal(plan.uncertain, true);
+  assert.ok(plan.args.includes([id, child.id, unrelated.id].join(',')));
+  assert.match(plan.affected, /1 个子任务/);
+  assert.throws(() => stopPlan(view.backends[0], data));
 });

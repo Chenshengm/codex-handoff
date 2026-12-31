@@ -7,13 +7,13 @@ function clean(value) {
 function describe(thread) {
   const { id, pids, current, route, status } = thread;
   const title = clean(thread.title) || id;
-  const estimated = ['rollout', 'history'].includes(thread.source) && status !== 'unknown';
-  const state = (({ active: '运行中', idle: '空闲' })[status] || '状态未知') + (estimated ? '（推测）' : '');
+  const state = (thread.source === 'app-server' && ({ active: '运行中', idle: '空闲' })[status]) || '未核实';
   const action = ({ attach: '重连原后台', resume: '恢复', wait: '等待释放' })[route] || '仅观察';
   const owner = pids.length ? 'PID ' + pids.map(pid => pid > 0 ? pid : '未知').join(', ') : '未发现写锁';
   const summary = [current && '当前', state, action].filter(Boolean).join(' · ');
   const context = route === 'wait' ? 'Wait' : ['attach', 'resume'].includes(route) ? 'Open' : '';
-  const interrupt = !current && !(status === 'idle' && thread.source === 'app-server') && pids.length === 1 && route !== 'blocked';
+  const interrupt = !current && !thread.agent && !thread.isLocal && thread.canTakeOver !== false &&
+    state === '运行中' && pids.length === 1 && route === 'attach' && !!thread.turn;
   return {
     title, state, action, owner, summary, interrupt,
     contextValue: 'thread' + context + (interrupt ? 'Interrupt' : '')
@@ -31,7 +31,7 @@ function canStop(backend, threads) {
   return backend.stoppable === true && !backend.isLocal && !backend.protected && backend.threads.length > 0 &&
     backend.threads.every(id => {
       const t = threads.get(id);
-      return t && !t.current && t.pids.length === 1 && t.pids[0] === backend.pid;
+      return t && !t.current && !t.isLocal && t.pids.length === 1 && t.pids[0] === backend.pid;
     });
 }
 
@@ -46,13 +46,19 @@ function stopPlan(selected, snapshot) {
     throw new Error('后台或持锁会话已变化，请重新选择。');
   }
   const affected = backend.threads.map(id => byId.get(id));
-  const details = affected.map(t => {
+  const details = affected.filter(t => !t.agent).map(t => {
     const { title, state } = describe(t);
     return `[${state}] ${title} · ${t.id}`;
   });
+  const agents = affected.filter(t => t.agent);
+  if (agents.length) {
+    const active = agents.filter(t => describe(t).state === '运行中').length;
+    const unknown = agents.filter(t => describe(t).state === '未核实').length;
+    details.push(`另有 ${agents.length} 个子任务（${active} 个运行中，${unknown} 个未核实）`);
+  }
   return {
     affected: details.join('\n'),
-    active: affected.filter(t => t.status === 'active').length,
+    active: affected.filter(t => t.status === 'active' || t.last_status === 'active').length,
     uncertain: affected.some(t => t.source !== 'app-server' || t.status === 'unknown'),
     args: ['stop', String(backend.pid), '--start', String(backend.start),
       '--expect', backend.threads.join(','), '--yes']

@@ -8,6 +8,7 @@ import os
 import shlex
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 from . import __version__
@@ -31,6 +32,7 @@ def parser() -> argparse.ArgumentParser:
     listing = commands.add_parser("list", help="列出后台、持锁会话和最近历史")
     listing.add_argument("--json", action="store_true", help="输出机器可读的快照")
     mode = listing.add_mutually_exclusive_group()
+    mode.add_argument("--conflicts", action="store_true", help="仅列出近 30 分钟内打开失败且仍有其他写入方的主会话")
     mode.add_argument("--all", action="store_true", help="显示所有未归档主会话")
     mode.add_argument("--locked", action="store_true", help="只列持锁会话及后台")
     listing.add_argument("--pid", type=int, help="仅显示指定后台")
@@ -62,7 +64,7 @@ def parser() -> argparse.ArgumentParser:
 
 def _legacy(args: list[str]) -> list[str]:
     if not args:
-        return ["list", "--locked"]
+        return ["list", "--conflicts"]
     if not args[0].startswith("--") or args[0] in ("--version", "--help"):
         return args
     tail = args.copy()
@@ -82,12 +84,15 @@ def _legacy(args: list[str]) -> list[str]:
 def summary(t: Thread) -> str:
     owners = ", ".join(str(i) if i > 0 else "未知" for i in t.pids)
     ownership = f"PID {owners}" if owners else "未发现本机写锁"
-    return f"{ownership} · {state(t)} · {ROUTES[t.route]}" + (" · 当前" if t.current else "")
+    if t.current:
+        return f"{ownership} · 当前会话（受保护）"
+    return f"{ownership} · {state(t)} · {ROUTES[t.route]}" if t.pids else f"{ownership} · {ROUTES[t.route]}"
 
 
 def listing(home: Path, args):
-    limit = None if args.all else (0 if args.locked else 80)
+    limit = None if args.all else (0 if args.locked or args.conflicts else 80)
     report = inspect(home, limit=limit, target=args.thread or "")
+    by_id = {t.id: t for t in report.threads}
     if args.pid is not None:
         report.backends = [report.backend(args.pid)]
         report.threads = [t for t in report.threads if args.pid in t.pids]
@@ -95,18 +100,34 @@ def listing(home: Path, args):
         t = report.thread(args.thread)
         report.threads = [t]
         report.backends = [b for b in report.backends if b.pid in t.pids]
+    if args.conflicts:
+        report.threads = [t for t in report.threads if t.conflict]
+        owners = {pid for t in report.threads for pid in t.pids}
+        report.backends = [b for b in report.backends if b.pid in owners]
     if args.json:
         print(json.dumps(report.public(), ensure_ascii=False))
         return
     for note in report.warnings:
         print(note, file=sys.stderr)
-    for b in report.backends:
-        mode = " · 受保护" if b.protected else ""
-        print(f"PID {b.pid} · {b.kind} ({b.transport}) · {len(b.threads)} 个持锁会话{mode}")
-    for t in report.threads:
-        print(f"  {t.id}  {summary(t)}\n    {t.title}")
-    if not report.threads:
-        print("没有找到匹配的会话。")
+    children = Counter(t.root for t in by_id.values() if t.agent and t.pids and t.root)
+    if not args.conflicts:
+        for b in report.backends:
+            mode = " · 受保护" if b.protected else ""
+            agents = sum(by_id[i].agent for i in b.threads)
+            print(f"PID {b.pid} · {b.kind} ({b.transport}) · {len(b.threads)-agents} 个持锁主会话"
+                  f" · {agents} 个子任务{mode}")
+    visible = [t for t in report.threads if not t.agent or args.thread]
+    for t in visible:
+        extra = f" · {children[t.id]} 个子任务" if children[t.id] else ""
+        marker = " · 近期打开时遇到占用" if t.conflict else ""
+        print(f"  {t.id}  {summary(t)}{extra}{marker}\n    {t.title}")
+    if any(t.conflict for t in visible):
+        print("CLI 提示被占用时，请等任务完成，在持锁窗口返回聊天总览或关闭该会话标签，释放后回 CLI 按 R 重试。")
+    if not visible:
+        if args.conflicts:
+            print("未查到近 30 分钟内打开失败且仍被占用的主会话。可在 CLI 按 R 重试，稍后刷新，或用 list --locked 查看全部持锁主会话。")
+        else:
+            print("没有找到匹配的会话。")
 
 
 def resume_args(report: Report, t: Thread) -> list[str]:

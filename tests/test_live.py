@@ -15,6 +15,7 @@ from pathlib import Path
 
 from codex_handoff.actions import interrupt
 from codex_handoff.backend import inspect, live_status
+from codex_handoff.conflicts import recent_conflicts
 from codex_handoff.rpc import Client
 from codex_handoff.scan import scan
 
@@ -140,11 +141,15 @@ class LiveTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 new.rpc("thread/resume", resume)
             self.assertEqual(scan(self.home).holders, {tid: [self.server.pid], other: [self.server.pid]})
+            self.wait_for(lambda: destination.pid in recent_conflicts(self.home).get(tid, []), "conflict log")
+            report = inspect(self.home)
+            self.assertEqual([t.id for t in report.threads if t.conflict], [tid])
             self.assertEqual(owner.rpc("thread/unsubscribe", params)["status"], "unsubscribed")
             self.wait_for(lambda: tid not in scan(self.home).holders, "original writer release")
             self.assertEqual(scan(self.home).holders, {other: [self.server.pid]})
             self.assertEqual(new.rpc("thread/resume", resume)["thread"]["id"], tid)
             self.assertEqual(self.latest(new, tid)["id"], turn_id)
+            self.assertFalse(inspect(self.home).thread(tid).conflict)
             self.assertEqual(scan(self.home).holders, {tid: [destination.pid], other: [self.server.pid]})
 
     def test_stop_only_fixture_backend_and_recheck_locks(self):
