@@ -1,22 +1,41 @@
 {
   "name": "codex-handoff",
   "displayName": "Codex Handoff",
-  "description": "在 Linux 和 Remote-SSH 上查看 Codex 会话占用，重连原后台或等待写锁释放后继续。",
-  "version": "0.1.0",
+  "description": "在 VS Code 的 Codex 会话菜单中接管写锁，用总控面板管理共享后台、运行状态和任务。",
+  "version": "0.2.0",
   "publisher": "codex-handoff",
   "license": "SEE LICENSE IN LICENSE",
-  "repository": { "type": "git", "url": "https://github.com/Chenshengm/codex-handoff.git" },
-  "homepage": "https://github.com/Chenshengm/codex-handoff#readme",
-  "engines": { "vscode": "^1.88.0" },
-  "categories": ["Other"],
-  "keywords": ["codex", "sessions", "remote-ssh"],
-  "main": "./extension/main.js",
-  "extensionKind": ["workspace"],
-  "capabilities": {
-    "untrustedWorkspaces": { "supported": false },
-    "virtualWorkspaces": { "supported": false }
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Chenshengm/codex-handoff.git"
   },
-  "scripts": { "test": "node --test tests/*.test.js" },
+  "homepage": "https://github.com/Chenshengm/codex-handoff#readme",
+  "engines": {
+    "vscode": "^1.88.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "codex",
+    "sessions",
+    "remote-ssh"
+  ],
+  "main": "./extension/main.js",
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.js"
+  },
   "contributes": {
     "configuration": {
       "title": "Codex Handoff",
@@ -26,52 +45,286 @@
           "default": "python3",
           "scope": "machine",
           "description": "运行 Codex 的 Linux 主机上的 Python 3.10+ 可执行文件路径。"
+        },
+        "codexHandoff.showInCodex": {
+          "type": "boolean",
+          "default": true,
+          "description": "在官方 Codex 侧栏增加可折叠的持锁会话目录。"
         }
       }
     },
     "viewsContainers": {
       "activitybar": [
-        { "id": "codexHandoff", "title": "Codex Handoff", "icon": "extension/handoff.svg" }
+        {
+          "id": "codexHandoff",
+          "title": "Codex Handoff",
+          "icon": "extension/handoff.svg"
+        }
       ]
     },
     "views": {
       "codexHandoff": [
-        { "id": "codexHandoff.sessions", "name": "会话与后台" }
+        {
+          "id": "codexHandoff.sessions",
+          "name": "会话与后台"
+        }
+      ],
+      "codexViewContainer": [
+        {
+          "id": "codexHandoff.locks",
+          "name": "持锁会话",
+          "when": "codexHandoff.integrated && chatgpt.doesNotSupportSecondarySidebar",
+          "visibility": "collapsed",
+          "icon": "extension/handoff.svg"
+        }
+      ],
+      "codexSecondaryViewContainer": [
+        {
+          "id": "codexHandoff.secondaryLocks",
+          "name": "持锁会话",
+          "when": "codexHandoff.integrated && !chatgpt.doesNotSupportSecondarySidebar",
+          "visibility": "collapsed",
+          "icon": "extension/handoff.svg"
+        }
       ]
     },
     "commands": [
-      { "command": "codexHandoff.new", "title": "在共享后台新建会话", "category": "Codex Handoff", "icon": "$(plus)" },
-      { "command": "codexHandoff.refresh", "title": "刷新会话", "category": "Codex Handoff", "icon": "$(refresh)" },
-      { "command": "codexHandoff.pick", "title": "搜索并继续会话", "category": "Codex Handoff", "icon": "$(search)" },
-      { "command": "codexHandoff.open", "title": "在终端继续", "icon": "$(terminal)" },
-      { "command": "codexHandoff.wait", "title": "等待写锁释放后继续", "icon": "$(watch)" },
-      { "command": "codexHandoff.watch", "title": "在终端观察状态", "icon": "$(eye)" },
-      { "command": "codexHandoff.copy", "title": "复制会话 ID", "icon": "$(copy)" },
-      { "command": "codexHandoff.interrupt", "title": "仅中断此会话的当前任务…" },
-      { "command": "codexHandoff.stop", "title": "终止整个后台…" }
+      {
+        "command": "codexHandoff.new",
+        "title": "在共享后台新建会话",
+        "category": "Codex Handoff",
+        "icon": "$(plus)"
+      },
+      {
+        "command": "codexHandoff.refresh",
+        "title": "刷新会话",
+        "category": "Codex Handoff",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "codexHandoff.pick",
+        "title": "搜索并继续会话",
+        "category": "Codex Handoff",
+        "icon": "$(search)"
+      },
+      {
+        "command": "codexHandoff.open",
+        "title": "在终端继续",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "codexHandoff.wait",
+        "title": "等待写锁释放后继续",
+        "icon": "$(watch)"
+      },
+      {
+        "command": "codexHandoff.watch",
+        "title": "在终端观察状态",
+        "icon": "$(eye)"
+      },
+      {
+        "command": "codexHandoff.copy",
+        "title": "复制会话 ID",
+        "icon": "$(copy)"
+      },
+      {
+        "command": "codexHandoff.interrupt",
+        "title": "仅中断此会话的当前任务…"
+      },
+      {
+        "command": "codexHandoff.stop",
+        "title": "终止整个后台…"
+      },
+      {
+        "command": "codexHandoff.dashboard",
+        "title": "打开后台总控",
+        "category": "Codex Handoff",
+        "icon": "$(dashboard)"
+      },
+      {
+        "command": "codexHandoff.takeover",
+        "title": "接管到当前 Codex 窗口…",
+        "category": "Codex Handoff",
+        "icon": "$(unlock)"
+      },
+      {
+        "command": "codexHandoff.pickLocked",
+        "title": "选择带锁会话并接管…",
+        "category": "Codex Handoff",
+        "icon": "$(unlock)"
+      },
+      {
+        "command": "codexHandoff.folder",
+        "title": "接管此目录的 Codex 会话…",
+        "category": "Codex Handoff",
+        "icon": "$(unlock)"
+      },
+      {
+        "command": "codexHandoff.openCodex",
+        "title": "在 Codex 中打开",
+        "category": "Codex Handoff",
+        "icon": "$(go-to-file)"
+      }
     ],
     "menus": {
       "commandPalette": [
-        { "command": "codexHandoff.open", "when": "false" },
-        { "command": "codexHandoff.wait", "when": "false" },
-        { "command": "codexHandoff.watch", "when": "false" },
-        { "command": "codexHandoff.copy", "when": "false" },
-        { "command": "codexHandoff.interrupt", "when": "false" },
-        { "command": "codexHandoff.stop", "when": "false" }
+        {
+          "command": "codexHandoff.open",
+          "when": "false"
+        },
+        {
+          "command": "codexHandoff.wait",
+          "when": "false"
+        },
+        {
+          "command": "codexHandoff.watch",
+          "when": "false"
+        },
+        {
+          "command": "codexHandoff.copy",
+          "when": "false"
+        },
+        {
+          "command": "codexHandoff.interrupt",
+          "when": "false"
+        },
+        {
+          "command": "codexHandoff.stop",
+          "when": "false"
+        },
+        {
+          "command": "codexHandoff.takeover",
+          "when": "false"
+        },
+        {
+          "command": "codexHandoff.folder",
+          "when": "false"
+        },
+        {
+          "command": "codexHandoff.openCodex",
+          "when": "false"
+        }
       ],
       "view/title": [
-        { "command": "codexHandoff.new", "when": "view == codexHandoff.sessions", "group": "navigation@0" },
-        { "command": "codexHandoff.pick", "when": "view == codexHandoff.sessions", "group": "navigation@1" },
-        { "command": "codexHandoff.refresh", "when": "view == codexHandoff.sessions", "group": "navigation@2" }
+        {
+          "command": "codexHandoff.new",
+          "when": "view == codexHandoff.sessions",
+          "group": "navigation@0"
+        },
+        {
+          "command": "codexHandoff.pick",
+          "when": "view == codexHandoff.sessions",
+          "group": "navigation@1"
+        },
+        {
+          "command": "codexHandoff.refresh",
+          "when": "view == codexHandoff.sessions",
+          "group": "navigation@2"
+        },
+        {
+          "command": "codexHandoff.dashboard",
+          "when": "(view == codexHandoff.sessions || view == codexHandoff.locks || view == codexHandoff.secondaryLocks) || (view == chatgpt.sidebarView || view == chatgpt.sidebarSecondaryView)",
+          "group": "navigation@3"
+        },
+        {
+          "command": "codexHandoff.pickLocked",
+          "when": "(view == chatgpt.sidebarView || view == chatgpt.sidebarSecondaryView)",
+          "group": "navigation@4"
+        },
+        {
+          "command": "codexHandoff.refresh",
+          "when": "view == codexHandoff.locks || view == codexHandoff.secondaryLocks",
+          "group": "navigation@2"
+        }
       ],
       "view/item/context": [
-        { "command": "codexHandoff.open", "when": "view == codexHandoff.sessions && viewItem =~ /^threadOpen/", "group": "inline" },
-        { "command": "codexHandoff.wait", "when": "view == codexHandoff.sessions && viewItem =~ /^threadWait/", "group": "inline" },
-        { "command": "codexHandoff.watch", "when": "view == codexHandoff.sessions && viewItem =~ /^thread/", "group": "navigation@1" },
-        { "command": "codexHandoff.copy", "when": "view == codexHandoff.sessions && viewItem =~ /^thread/", "group": "navigation@2" },
-        { "command": "codexHandoff.interrupt", "when": "view == codexHandoff.sessions && viewItem =~ /Interrupt$/", "group": "terminate" },
-        { "command": "codexHandoff.stop", "when": "view == codexHandoff.sessions && viewItem == stoppable", "group": "terminate" }
+        {
+          "command": "codexHandoff.open",
+          "when": "(view == codexHandoff.sessions || view == codexHandoff.locks || view == codexHandoff.secondaryLocks) && viewItem =~ /^threadOpen/",
+          "group": "inline"
+        },
+        {
+          "command": "codexHandoff.wait",
+          "when": "(view == codexHandoff.sessions || view == codexHandoff.locks || view == codexHandoff.secondaryLocks) && viewItem =~ /^threadWait/",
+          "group": "inline"
+        },
+        {
+          "command": "codexHandoff.watch",
+          "when": "(view == codexHandoff.sessions || view == codexHandoff.locks || view == codexHandoff.secondaryLocks) && viewItem =~ /^thread/",
+          "group": "navigation@1"
+        },
+        {
+          "command": "codexHandoff.copy",
+          "when": "(view == codexHandoff.sessions || view == codexHandoff.locks || view == codexHandoff.secondaryLocks) && viewItem =~ /^thread/",
+          "group": "navigation@2"
+        },
+        {
+          "command": "codexHandoff.interrupt",
+          "when": "(view == codexHandoff.sessions || view == codexHandoff.locks || view == codexHandoff.secondaryLocks) && viewItem =~ /Interrupt$/",
+          "group": "terminate"
+        },
+        {
+          "command": "codexHandoff.stop",
+          "when": "(view == codexHandoff.sessions || view == codexHandoff.locks || view == codexHandoff.secondaryLocks) && viewItem == stoppable",
+          "group": "terminate"
+        },
+        {
+          "command": "codexHandoff.takeover",
+          "when": "(view == codexHandoff.sessions || view == codexHandoff.locks || view == codexHandoff.secondaryLocks) && viewItem =~ /^thread(Open|Wait)Locked/",
+          "group": "navigation@0"
+        },
+        {
+          "command": "codexHandoff.openCodex",
+          "when": "(view == codexHandoff.sessions || view == codexHandoff.locks || view == codexHandoff.secondaryLocks) && viewItem =~ /^thread(Open|Wait)(Local|Free)/",
+          "group": "navigation@0"
+        }
+      ],
+      "webview/context": [
+        {
+          "command": "codexHandoff.takeover",
+          "when": "webviewId == 'chatgpt.conversationEditor'",
+          "group": "codexHandoff@1"
+        },
+        {
+          "command": "codexHandoff.pickLocked",
+          "when": "webviewId == 'chatgpt.sidebarView' || webviewId == 'chatgpt.sidebarSecondaryView' || webviewId == 'chatgpt.panelView'",
+          "group": "codexHandoff@1"
+        },
+        {
+          "command": "codexHandoff.dashboard",
+          "when": "webviewId == 'chatgpt.sidebarView' || webviewId == 'chatgpt.sidebarSecondaryView' || webviewId == 'chatgpt.panelView' || webviewId == 'chatgpt.conversationEditor'",
+          "group": "codexHandoff@2"
+        }
+      ],
+      "editor/title/context": [
+        {
+          "command": "codexHandoff.takeover",
+          "when": "resourceScheme == openai-codex",
+          "group": "codexHandoff@1"
+        },
+        {
+          "command": "codexHandoff.dashboard",
+          "when": "resourceScheme == openai-codex",
+          "group": "codexHandoff@2"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "codexHandoff.takeover",
+          "when": "resourceScheme == openai-codex",
+          "group": "navigation@1"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "codexHandoff.folder",
+          "when": "explorerResourceIsFolder && (resourceScheme == file || resourceScheme == vscode-remote)",
+          "group": "codexHandoff@1"
+        }
       ]
     }
-  }
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ]
 }

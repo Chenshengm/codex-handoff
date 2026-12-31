@@ -9,6 +9,8 @@ import struct
 import time
 from pathlib import Path
 
+from . import __version__
+
 _GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _MAX_MESSAGE = 16 * 1024 * 1024
 
@@ -34,7 +36,7 @@ class Client:
             if pid <= 0 or pid != self.pid or uid != os.getuid():
                 raise RuntimeError("连接的后台 PID 或用户身份与预期不符")
             self._upgrade()
-            self.rpc("initialize", {"clientInfo": {"name": "codex_handoff", "version": "0.1.0"}})
+            self.rpc("initialize", {"clientInfo": {"name": "codex_handoff", "version": __version__}})
             self._send(1, b'{"method":"initialized"}')
             return self
         except BaseException:

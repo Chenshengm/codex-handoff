@@ -6,3 +6,4 @@
 !codex_handoff/*.py
 !extension/*.js
 !extension/*.svg
+!extension/*.css

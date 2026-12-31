@@ -16,6 +16,7 @@ from pathlib import Path
 from codex_handoff.actions import interrupt
 from codex_handoff.backend import inspect, live_status
 from codex_handoff.rpc import Client
+from codex_handoff.scan import scan
 
 
 @unittest.skipUnless(os.environ.get("CODEX_HANDOFF_LIVE") == "1", "live tests are opt-in")
@@ -25,8 +26,8 @@ class LiveTests(unittest.TestCase):
     def setUp(self):
         # Fail closed on hosts that disallow user/network namespaces. Neither
         # model credentials nor the user's Codex configuration are inherited.
-        isolate = ["unshare", "--user", "--map-root-user", "--net"]
-        if subprocess.run([*isolate, "true"], stderr=subprocess.DEVNULL).returncode:
+        self.isolate = ["unshare", "--user", "--map-root-user", "--net"]
+        if subprocess.run([*self.isolate, "true"], stderr=subprocess.DEVNULL).returncode:
             self.skipTest("cannot isolate app-server networking")
         tmp = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(tmp.cleanup)
@@ -34,6 +35,7 @@ class LiveTests(unittest.TestCase):
         self.home.mkdir(mode=0o700)
         self.endpoint = self.home / "control.sock"
         (self.home / "config.toml").write_text(
+            'thread_unload_delay_secs = 1\n'
             'model_provider = "offline"\n'
             '[model_providers.offline]\n'
             'name = "offline"\n'
@@ -41,28 +43,33 @@ class LiveTests(unittest.TestCase):
             'wire_api = "responses"\n'
             '[features]\nplugins = false\napps = false\n'
         )
-        env = {"HOME": tmp.name, "CODEX_HOME": str(self.home),
+        self.server = self.start_server(self.endpoint)
+
+    def start_server(self, endpoint):
+        env = {"HOME": str(self.home.parent), "CODEX_HOME": str(self.home),
                "PATH": os.environ["PATH"], "SHELL": "/bin/bash"}
-        self.server = subprocess.Popen(
-            [*isolate, "codex", "app-server", "--listen", f"unix://{self.endpoint}"],
-            env=env, cwd=tmp.name, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        server = subprocess.Popen(
+            [*self.isolate, "codex", "app-server", "--listen", f"unix://{endpoint}"],
+            env=env, cwd=self.home.parent, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        self.addCleanup(self.stop_server)
-        self.wait_for(self.endpoint.is_socket, "server startup")
+        self.addCleanup(self.stop_server, server)
+        self.wait_for(endpoint.is_socket, "server startup", server)
+        return server
 
-    def stop_server(self):
-        self.server.terminate()
+    @staticmethod
+    def stop_server(server):
+        server.terminate()
         try:
-            self.server.wait(timeout=5)
+            server.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            self.server.kill()
-            self.server.wait(timeout=5)
+            server.kill()
+            server.wait(timeout=5)
 
-    def wait_for(self, ready, label):
+    def wait_for(self, ready, label, server=None):
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
-            self.assertIsNone(self.server.poll(), "temporary app-server exited")
+            self.assertIsNone((server or self.server).poll(), "temporary app-server exited")
             if ready():
                 return
             time.sleep(0.05)
@@ -118,6 +125,27 @@ class LiveTests(unittest.TestCase):
             self.wait_for(lambda: live_status(first, other) == "idle", "second turn")
             finished = self.latest(first, other)
             self.assertEqual((finished["id"], finished["status"]), (other_id, "completed"))
+
+    def test_handoff_between_servers_preserves_other_writer(self):
+        endpoint = self.home / "destination.sock"
+        destination = self.start_server(endpoint)
+        with self.client() as owner, self.client() as observer, Client(endpoint, destination.pid, timeout=5) as new:
+            tid, turn_id = self.start_sleep(owner, 1)
+            other, _ = self.start_sleep(owner, 1)
+            self.wait_for(lambda: live_status(owner, tid) == "idle", "idle thread")
+            params = {"threadId": tid}
+            resume = {**params, "excludeTurns": True}
+            # A fresh connection cannot unsubscribe the original owner.
+            self.assertEqual(observer.rpc("thread/unsubscribe", params)["status"], "notSubscribed")
+            with self.assertRaises(RuntimeError):
+                new.rpc("thread/resume", resume)
+            self.assertEqual(scan(self.home).holders, {tid: [self.server.pid], other: [self.server.pid]})
+            self.assertEqual(owner.rpc("thread/unsubscribe", params)["status"], "unsubscribed")
+            self.wait_for(lambda: tid not in scan(self.home).holders, "original writer release")
+            self.assertEqual(scan(self.home).holders, {other: [self.server.pid]})
+            self.assertEqual(new.rpc("thread/resume", resume)["thread"]["id"], tid)
+            self.assertEqual(self.latest(new, tid)["id"], turn_id)
+            self.assertEqual(scan(self.home).holders, {tid: [destination.pid], other: [self.server.pid]})
 
     def test_stop_only_fixture_backend_and_recheck_locks(self):
         from codex_handoff.actions import stop

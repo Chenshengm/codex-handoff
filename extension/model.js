@@ -28,7 +28,7 @@ function terminalArgs(thread, watch = false) {
 }
 
 function canStop(backend, threads) {
-  return backend.stoppable === true && !backend.protected && backend.threads.length > 0 &&
+  return backend.stoppable === true && !backend.isLocal && !backend.protected && backend.threads.length > 0 &&
     backend.threads.every(id => {
       const t = threads.get(id);
       return t && !t.current && t.pids.length === 1 && t.pids[0] === backend.pid;

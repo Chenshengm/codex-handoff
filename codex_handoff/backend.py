@@ -34,6 +34,7 @@ class Backend:
     threads: list[str]
     stoppable: bool
     transport: str
+    ppid: int = 0
 
 
 @dataclass
@@ -173,7 +174,7 @@ def build(home: Path, snapshot: Snapshot, *, limit: int | None, target: str = ""
             except (OSError, RuntimeError):
                 safe = False
                 report.warnings.append(f"PID {pid} 的 Unix 接口不可用，已保留原后台。")
-        report.backends.append(Backend(pid, p.start, p.kind, protected, threads, safe, transport))
+        report.backends.append(Backend(pid, p.start, p.kind, protected, threads, safe, transport, p.ppid))
 
     recent = sorted((e for e in entries.values() if e.id not in holders and not e.agent),
                     key=lambda e: -e.updated)
