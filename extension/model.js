@@ -1,5 +1,7 @@
 'use strict';
 
+const { activityBadge } = require('./dashboard');
+
 function clean(value) {
   return String(value || '').replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').replace(/\$\(/g, '＄(').trim();
 }
@@ -10,7 +12,7 @@ function describe(thread) {
   const state = (thread.source === 'app-server' && ({ active: '运行中', idle: '空闲' })[status]) || '未核实';
   const action = ({ attach: '重连原后台', resume: '恢复', wait: '等待释放' })[route] || '仅观察';
   const owner = pids.length ? 'PID ' + pids.map(pid => pid > 0 ? pid : '未知').join(', ') : '未发现写锁';
-  const summary = [current && '当前', state, action].filter(Boolean).join(' · ');
+  const summary = [current && '当前', pids.length && activityBadge(thread).text, action].filter(Boolean).join(' · ');
   const context = route === 'wait' ? 'Wait' : ['attach', 'resume'].includes(route) ? 'Open' : '';
   const interrupt = !current && !thread.agent && !thread.isLocal && thread.canTakeOver !== false &&
     state === '运行中' && pids.length === 1 && route === 'attach' && !!thread.turn;

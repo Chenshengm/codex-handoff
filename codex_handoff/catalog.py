@@ -165,41 +165,8 @@ def catalog(home: Path, *, locked: set[str] | None = None) -> tuple[dict[str, En
     return entries, warnings
 
 
-def _tail_status(home: Path, entry: Entry) -> str:
-    # Only a recent lifecycle event is evidence, and only while the lock exists.
-    if not entry.path:
-        return "unknown"
-    try:
-        path = Path(entry.path).resolve()
-        if not path.is_relative_to((home / "sessions").resolve()) or not path.is_file():
-            return "unknown"
-        with path.open("rb") as f:
-            size = f.seek(0, 2)
-            f.seek(max(0, size - 1024 * 1024))
-            lines = f.read(1024 * 1024).splitlines()
-        for line in reversed(lines):
-            if b'event_msg' not in line:
-                continue
-            try:
-                event = json.loads(line)
-                if event["type"] != "event_msg":
-                    continue
-                kind = event["payload"]["type"]
-            except (KeyError, TypeError, ValueError, RecursionError):
-                continue
-            if kind in ("task_started", "turn_started"):
-                return "active"
-            if kind in ("task_complete", "turn_completed", "turn_aborted"):
-                return "idle"
-    except (OSError, RuntimeError, ValueError):
-        pass
-    return "unknown"
-
-
-def estimate(home: Path, entry: Entry) -> tuple[str, str]:
-    status = _tail_status(home, entry)
-    if status != "unknown":
-        return status, "rollout"
+def history_hint(home: Path, entry: Entry) -> tuple[str, str]:
+    """Safety fallback for older/unsynchronized stores. Never shown as live state."""
     db = _database(home, "thread_history")
     if db:
         try:

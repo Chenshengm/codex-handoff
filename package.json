@@ -2,7 +2,7 @@
   "name": "codex-handoff",
   "displayName": "Codex Handoff",
   "description": "在 VS Code 中找到打开失败且仍被占用的 Codex 会话，查看写锁归属，接管会话或连回原后台。",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "publisher": "codex-handoff",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
@@ -49,7 +49,7 @@
         "codexHandoff.showInCodex": {
           "type": "boolean",
           "default": true,
-          "description": "在 Codex 侧栏显示近 30 分钟打开失败且仍被占用的主会话。"
+          "description": "在 Codex 侧栏显示可匹配到持锁后台的全部主会话，并折叠子任务。"
         }
       }
     },
@@ -66,13 +66,13 @@
       "codexHandoff": [
         {
           "id": "codexHandoff.sessions",
-          "name": "最近遇到占用"
+          "name": "后台会话"
         }
       ],
       "codexViewContainer": [
         {
           "id": "codexHandoff.locks",
-          "name": "最近遇到占用",
+          "name": "后台会话",
           "when": "codexHandoff.integrated && chatgpt.doesNotSupportSecondarySidebar",
           "visibility": "collapsed",
           "icon": "extension/handoff.svg",
@@ -82,7 +82,7 @@
       "codexSecondaryViewContainer": [
         {
           "id": "codexHandoff.secondaryLocks",
-          "name": "最近遇到占用",
+          "name": "后台会话",
           "when": "codexHandoff.integrated && !chatgpt.doesNotSupportSecondarySidebar",
           "visibility": "collapsed",
           "icon": "extension/handoff.svg",
@@ -176,6 +176,11 @@
         "command": "codexHandoff.configure",
         "title": "配置单会话解锁",
         "category": "Codex Handoff"
+      },
+      {
+        "command": "codexHandoff.detail",
+        "title": "查看会话详情",
+        "category": "Codex Handoff"
       }
     ],
     "menus": {
@@ -214,6 +219,10 @@
         },
         {
           "command": "codexHandoff.release",
+          "when": "false"
+        },
+        {
+          "command": "codexHandoff.detail",
           "when": "false"
         }
       ],
@@ -299,6 +308,11 @@
           "command": "codexHandoff.release",
           "when": "view == codexHandoff.sessions && viewItem == threadRelease",
           "group": "navigation@0"
+        },
+        {
+          "command": "codexHandoff.detail",
+          "when": "view == codexHandoff.sessions && viewItem =~ /^thread/",
+          "group": "navigation@3"
         }
       ],
       "webview/context": [

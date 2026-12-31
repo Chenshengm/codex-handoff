@@ -89,9 +89,16 @@ def _legacy(args: list[str]) -> list[str]:
 def summary(t: Thread) -> str:
     owners = ", ".join(str(i) if i > 0 else "未知" for i in t.pids)
     ownership = f"PID {owners}" if owners else "未发现本机写锁"
-    if t.current:
-        return f"{ownership} · 当前会话（受保护）"
-    return f"{ownership} · {state(t)} · {ROUTES[t.route]}" if t.pids else f"{ownership} · {ROUTES[t.route]}"
+    if not t.pids:
+        return f"{ownership} · {ROUTES[t.route]}"
+    activity = state(t)
+    if t.status == "unknown":
+        activity = {
+            "inProgress": "运行中·记录", "started": "已记录开始", "unfinished": "上轮未结束",
+            "completed": "上轮完成", "interrupted": "上轮中断", "failed": "上轮失败"
+        }.get(t.activity.get("state"), "持锁中" if len(t.pids) == 1 and t.pids[0] > 0 else "状态未知")
+    route = "当前会话（受保护）" if t.current else ROUTES[t.route]
+    return f"{ownership} · {activity} · {route}"
 
 
 def listing(home: Path, args):

@@ -118,11 +118,13 @@ section { border: 1px solid var(--line); border-radius: 9px; }
 .badge.client-shared { color: var(--accent); }
 .badge.here { color: var(--violet); }
 .badge.other { color: var(--orange); }
-.badge.active { color: var(--green); }
+.badge.active, .badge.record-active { color: var(--green); }
+.badge.interrupted { color: var(--orange); }
+.badge.failed { color: var(--danger); }
 .badge.unknown { color: var(--amber); }
 .badge:last-child { min-width: 5.7em; }
 .badge:last-child::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.badge.idle::before { box-sizing: border-box; border: 1px solid currentColor; background: transparent; }
+.badge.idle::before, .badge.record-active::before, .badge.completed::before { box-sizing: border-box; border: 1px solid currentColor; background: transparent; }
 .controls { gap: 5px; flex-wrap: wrap; justify-content: flex-end; }
 .action { font-size: .96em; }
 .handoff, .release { background: var(--vscode-button-background, #1470bd); color: var(--vscode-button-foreground, white); }

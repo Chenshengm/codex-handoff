@@ -14,7 +14,7 @@
   const labels = {
     handoff: '接管到此窗口', release: '单独解锁', reload: '重载窗口解除…',
     interrupt: '中断任务…', attach: '连回原后台', watch: '观察写锁变化',
-    copy: '复制会话 ID', dashboard: '打开后台总控', help: '查看占用说明'
+    detail: '查看会话详情', copy: '复制会话 ID', dashboard: '打开后台总控', help: '查看占用说明'
   };
   const hints = {
     handoff: '查看如何在本窗口继续此会话。',
@@ -23,12 +23,13 @@
     interrupt: '中断正在执行的这一轮，保留原后台。',
     attach: '通过终端连接原共享后台，继续跟进任务。',
     watch: '在终端查看写锁是否释放。',
+    detail: '查看持锁后台、任务状态来源和时间。',
     copy: '复制完整的会话 ID。',
     dashboard: '查看其他客户端占用的会话和全部后台。',
     help: '查看 CLI 重试步骤和各操作的用途。'
   };
   const kinds = new Set(['client-vscode', 'client-cli', 'client-desktop', 'client-shared',
-    'client-unknown', 'here', 'other', 'unresolved', 'active', 'idle', 'unknown']);
+    'client-unknown', 'here', 'other', 'unresolved', 'active', 'idle', 'unknown', 'record-active', 'completed', 'interrupted', 'failed']);
 
   const alert = node('div', 'warning');
   alert.setAttribute('role', 'alert');
@@ -75,7 +76,7 @@
       if (row.attach) options.push('attach');
       if (row.interrupt) options.push('interrupt');
     }
-    if (!options.length) options.push('help');
+    if (!row.conflict || !options.length) options.unshift('detail');
     if (row.pid > 0) options.push('watch');
     return options.concat('copy', 'dashboard');
   }
@@ -134,7 +135,9 @@
     entry.title = [title, hints[action], clean(row.cwd), row.id, [pid, count].filter(Boolean).join(' · ')]
       .filter(Boolean).join('\n');
     const meta = node('span', 'meta');
-    meta.append(node('span', 'action', labels[action]));
+    if (row.conflict) meta.append(node('span', 'reported', '已报占用'));
+    if (action !== 'detail') meta.append(node('span', 'action', labels[action]));
+    else meta.append(node('span', 'id', 'ID ' + row.id.slice(-8)));
     if (count) meta.append(node('span', 'children', count));
     if (pid) meta.append(node('span', 'pid', pid));
     const badges = node('span', 'badges');
@@ -198,7 +201,7 @@
     placeMenu();
   }
 
-  empty.append(node('p', '', '未发现近期打开失败且仍被占用的会话。刚遇到提示可稍后刷新。'),
+  empty.append(node('p', '', '当前未检测到后台持有的主会话。'),
     command('dashboard', null, 'link'), command('help', null, 'link'));
   empty.hidden = true;
   root.append(alert, empty, list, menu);

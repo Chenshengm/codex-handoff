@@ -1,22 +1,23 @@
 'use strict';
 
 const { clean, describe, terminalArgs, canStop, stopPlan } = require('./model');
-const { createHandoff, identify, dashboardSnapshot, conflicts, conversationId } = require('./handoff');
+const { createHandoff, identify, dashboardSnapshot, heldSessions, conversationId } = require('./handoff');
 const { panelController, sidebarController } = require('./panel');
 const { badges } = require('./dashboard');
 const { createRelease } = require('./release');
 const { configure } = require('./configure');
 const viewId = 'codexHandoff.sessions';
 
-const emptyMessage = '近 30 分钟没有查到打开失败且仍被占用的主会话。刚遇到提示可稍后刷新，或在总控选择「其他客户端占用」。';
+const emptyMessage = '当前未检测到后台持有的主会话。';
 const cliHint = '请等任务完成，离开会话并关闭对应标签页。若仍持锁，在总控选择解除方式。确认写锁释放后再到 CLI 按 R。';
 
 function sidebarRows(snapshot) {
   const owners = new Map(snapshot.backends.map(b => [b.pid, b]));
-  return conflicts(snapshot).map(t => {
-    const b = owners.get(t.pids[0]);
+  return heldSessions(snapshot).map(t => {
+    const b = t.pids.length === 1 ? owners.get(t.pids[0]) : undefined;
     return { id: t.id, title: clean(t.title), cwd: clean(t.cwd), agentCount: t.agentCount, badges: badges(t, b),
-      pid: b.pid, start: b.start, canTakeOver: t.canTakeOver, canRelease: t.canRelease, bridge: !!b.bridge_pid,
+      pid: b?.pid, start: b?.start, conflict: !!t.conflict, canTakeOver: t.canTakeOver,
+      canRelease: t.canRelease, bridge: !!b?.bridge_pid,
       interrupt: describe(t).interrupt, attach: t.canTakeOver && t.route === 'attach', isLocal: t.isLocal };
   });
 }
@@ -28,16 +29,17 @@ function sessionItem(thread, group, { TreeItem, ThemeIcon }, backend) {
   item.thread = thread;
   item.backend = backend;
   const local = thread.isLocal;
-  item.contextValue = local ? (thread.canRelease ? 'threadRelease' : 'threadProtected') : info.contextValue.replace(/^thread(Open|Wait)/, '$&Locked');
-  item.description = [...badges(thread, backend).map(x => x.text),
+  item.contextValue = thread.canTakeOver ? info.contextValue.replace(/^thread(Open|Wait)/, '$&Locked') :
+    (thread.canRelease ? 'threadRelease' : 'threadProtected');
+  const tags = badges(thread, backend);
+  item.description = [thread.conflict && '已报占用', ...tags.map(x => x.text),
     thread.agentCount && thread.agentCount + ' 个子任务', thread.id.slice(-8)].filter(Boolean).join(' · ');
-  item.command = local && !thread.canRelease ? { command: 'codexHandoff.help', title: '查看 CLI 重试说明' } :
-    { command: local ? 'codexHandoff.release' : 'codexHandoff.takeover', title: local ? '查看解除选项' : '查看接管选项',
-      arguments: [{ thread, backend }] };
+  const action = thread.canRelease ? 'release' : thread.conflict && thread.canTakeOver ? 'takeover' : 'detail';
+  item.command = { command: 'codexHandoff.' + action, title: '查看会话详情和操作', arguments: [{ thread, backend }] };
   item.iconPath = new ThemeIcon(local ? 'shield' : 'lock');
   item.tooltip = [
-    info.title, local ? cliHint : '点击选择等待释放、重连或接管。右键可查看更多操作。',
-    info.owner + ' · ' + (info.state === '未核实' ? '后台未提供实时运行状态' : info.state),
+    info.title, thread.conflict && local ? cliHint : '单击查看详情，右键查看更多操作。',
+    info.owner + ' · ' + tags.map(x => x.text).join(' · '), tags[2].title,
     thread.agentCount && thread.agentCount + ' 个子任务已折叠', clean(thread.cwd), thread.id
   ].filter(Boolean).join('\n');
   return item;
@@ -49,15 +51,15 @@ function tree(snapshot, visible, vscode) {
   const result = [];
   for (const backend of snapshot.backends) {
     const { pid, start, kind, threads, transport, agentCount } = backend;
-    const matches = visible.filter(t => t.pids[0] === pid);
+    const matches = visible.filter(t => t.pids.length === 1 && t.pids[0] === pid);
     if (!matches.length) continue;
     const name = ['unix', 'stdio'].includes(transport) ? `${kind} (${transport})` : kind;
     const parent = new TreeItem(`PID ${pid} · ${name}`, Collapse.Expanded);
     parent.id = `pid/${pid}/${start}`;
     parent.backend = backend;
     parent.iconPath = new ThemeIcon(backend.isLocal ? 'shield' : 'server-process');
-    parent.description = backend.isLocal ? '当前后台' : `${matches.length} 条近期占用`;
-    parent.tooltip = `后台共持有 ${threads.length - agentCount} 个主会话和 ${agentCount} 个子任务。仅列出近期打开失败的主会话。`;
+    parent.description = backend.isLocal ? '当前后台' : `${matches.length} 个主会话`;
+    parent.tooltip = `后台共持有 ${threads.length - agentCount} 个主会话和 ${agentCount} 个子任务。`;
     if (canStop(backend, byId)) {
       parent.contextValue = 'stoppable';
       parent.tooltip += '右键终止会影响整个后台，确认前可查看完整范围。';
@@ -65,6 +67,7 @@ function tree(snapshot, visible, vscode) {
     parent.children = matches.map(t => sessionItem(t, parent.id, vscode, backend));
     result.push(parent);
   }
+  for (const t of visible.filter(t => t.pids.length > 1)) result.push(sessionItem(t, 'ambiguous', vscode));
   return result;
 }
 
@@ -144,7 +147,7 @@ function install(context, vscode, execFile) {
         const snapshot = identify(JSON.parse(stdout), process.pid);
         latest = snapshot;
         // Build this directory within the Codex view, independently of its webview DOM.
-        const visible = conflicts(snapshot);
+        const visible = heldSessions(snapshot);
         const message = snapshot.warnings.join('\n') || (visible.length ? undefined : emptyMessage);
         publish();
         roots = tree(snapshot, visible, vscode);
@@ -265,6 +268,23 @@ function install(context, vscode, execFile) {
     finally { busy = false; publish(); autoRefresh(); }
   }
 
+  async function detail(item) {
+    const snapshot = await refresh();
+    const t = snapshot.threads.find(t => t.id === item.thread.id && !t.agent);
+    if (!t?.pids.length) return window.showInformationMessage('此会话已释放写锁。');
+    const b = t.pids.length === 1 ? snapshot.backends.find(b => b.pid === t.pids[0]) : undefined;
+    const tags = badges(t, b);
+    const lines = [
+      [describe(t).owner, ...tags.map(tag => tag.text)].join(' · '), tags[2].title,
+      t.conflict && '近 30 分钟内打开这条会话时遇到了写锁冲突。',
+      t.agentCount && t.agentCount + ' 个子任务已折叠', clean(t.cwd), t.id
+    ].filter(Boolean);
+    const answer = await window.showInformationMessage(describe(t).title,
+      { modal: true, detail: lines.join('\n\n') }, '打开后台总控', '复制会话 ID');
+    if (answer === '打开后台总控') panel.show();
+    if (answer === '复制会话 ID') return vscode.env.clipboard.writeText(t.id);
+  }
+
   async function receive(msg) {
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'ready' || msg.type === 'refresh') return refresh();
@@ -274,6 +294,7 @@ function install(context, vscode, execFile) {
     const backend = latest.backends.find(b => b.pid === msg.pid && b.start === msg.start);
     const thread = latest.threads.find(t => t.id === msg.id);
     if (msg.type === 'stop' && backend) return change({ backend }, stop);
+    if (msg.type === 'detail' && thread && !thread.agent) return detail({ thread });
     if (msg.type === 'copy' && thread && !thread.agent) return vscode.env.clipboard.writeText(thread.id);
     if (!thread || thread.agent || (thread.pids.length && (!backend || !backend.threads.includes(thread.id)))) {
       throw new Error('目标会话或后台已变化，请刷新。');
@@ -303,16 +324,17 @@ function install(context, vscode, execFile) {
     }
   }));
   register('dashboard', panel.show);
+  register('detail', detail);
   register('release', release);
   register('configure', () => configure(context, vscode));
   register('help', async () => {
     const detail = [
-      '这里仅列出近 30 分钟打开时遇到占用、现在仍持锁的主会话。相同标题的子任务已折叠。',
+      '侧栏列出所有能匹配到持锁后台的主会话，子任务已折叠。「已报占用」表示近 30 分钟打开时曾遇到冲突。',
       '若 CLI 提示占用且标注「当前后台」，' + cliHint,
       '「单独解锁」只退订一条空闲会话。普通连接需要重载窗口，会影响整个窗口。可运行「配置单会话解锁」启用可选启动器。',
       '接管会先让你选择如何处理旧锁。等待释放会保留旧后台。连回原后台可在终端跟进任务。',
       '中断只停止正在执行的一轮。终止后台会影响同一 PID 的全部会话和子任务。',
-      '总控可查看全部后台及状态。「未核实」表示后台没有提供实时状态。'
+      '「运行中」和「空闲」由后台实时报告。带「记录」或「上轮」的标签来自最近一轮任务，点击会话可查看来源与时间。'
     ].join('\n\n');
     const open = '打开后台总控';
     if (await window.showInformationMessage('会话占用与按钮说明', { modal: true, detail }, open) === open) panel.show();

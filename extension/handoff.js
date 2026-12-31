@@ -52,7 +52,7 @@ function identify(snapshot, hostPid) {
     t.isLocal = !!b?.isLocal;
     t.agentCount = counts.get(t.id) || 0;
     t.canRelease = !!(t.conflict && t.isLocal && !t.current && !t.agent && !b.protected &&
-      b.threads.includes(t.id) && t.route === 'wait' && t.status !== 'active' &&
+      b.threads.includes(t.id) && t.route === 'wait' && t.status !== 'active' && t.last_status !== 'active' &&
       (!b.bridge_pid || (t.status === 'idle' && t.source === 'app-server')));
     t.canTakeOver = !!(b && b.threads.includes(t.id) && !b.isLocal && !b.protected &&
       !t.current && !t.agent && ['wait', 'attach'].includes(t.route));
@@ -73,9 +73,16 @@ function dashboardSnapshot(snapshot) {
   };
 }
 
-function conflicts(snapshot) {
-  return snapshot.threads.filter(t => t.conflict && !t.agent && (t.canTakeOver || t.isLocal))
-    .sort((a, b) => Number(a.isLocal) - Number(b.isLocal) || b.updated - a.updated);
+// The sidebars are an inventory, not a history of failed resume attempts.
+// A thread may appear in more than one PID group during an ownership change.
+function heldSessions(snapshot) {
+  const known = new Map(snapshot.backends.filter(b => b.pid > 0).map(b => [b.pid, new Set(b.threads)]));
+  const rows = new Map();
+  for (const t of snapshot.threads) {
+    if (!t.agent && t.pids.some(pid => known.get(pid)?.has(t.id))) rows.set(t.id, t);
+  }
+  return [...rows.values()].sort((a, b) =>
+    Number(!!b.conflict) - Number(!!a.conflict) || (b.updated || 0) - (a.updated || 0));
 }
 
 function getTarget(snapshot, id) {
@@ -211,4 +218,4 @@ function createHandoff({ vscode, refresh, change, stop, terminal, delay = sleep 
   return { takeover, pickLocked };
 }
 
-module.exports = { createHandoff, conversationId, editorTarget, identify, dashboardSnapshot, conflicts, within, getTarget };
+module.exports = { createHandoff, conversationId, editorTarget, identify, dashboardSnapshot, heldSessions, within, getTarget };

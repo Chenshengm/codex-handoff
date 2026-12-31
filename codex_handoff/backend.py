@@ -8,7 +8,8 @@ from pathlib import Path
 
 from . import bridge
 from .clients import client_kind
-from .catalog import ID, Entry, catalog, estimate
+from .activity import read_activity
+from .catalog import ID, Entry, catalog, history_hint
 from .conflicts import recent_conflicts
 from .rpc import Client
 from .scan import Process, Snapshot, process, scan
@@ -31,6 +32,7 @@ class Thread:
     root: str = ""
     conflict: bool = False
     last_status: str = "unknown"
+    activity: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -216,12 +218,19 @@ def build(home: Path, snapshot: Snapshot, *, limit: int | None, target: str = ""
         entry = entries.get(tid, Entry(tid))
         pids = holders.get(tid, [])
         status, source, last_status = "unknown", "unknown", "unknown"
+        activity = {}
         if tid in live and (pids[0] in report.endpoints or report.backend(pids[0]).bridge_pid):
             status, source = live[tid], "app-server"
-        elif pids:
-            # A lifecycle record may be stale. Keep it as a safety hint for
-            # destructive actions, never as the current state of a running task.
-            last_status, source = estimate(home, entry)
+        if pids and status == "unknown":
+            # Activity is display evidence. Never promote it to a live status,
+            # an attach route, or authorization to interrupt or unsubscribe.
+            owner = snapshot.processes.get(pids[0]) if len(pids) == 1 and not snapshot.warnings else None
+            activity = read_activity(home, entry, owner)
+            if activity:
+                source = activity["source"]
+                last_status = "idle" if activity["state"] in {"completed", "failed", "interrupted"} else "active"
+            else:
+                last_status, source = history_hint(home, entry)
         if (not ID.fullmatch(tid) or snapshot.warnings or len(pids) > 1 or
                 (pids and pids[0] not in snapshot.processes)):
             route = "blocked"
@@ -239,5 +248,5 @@ def build(home: Path, snapshot: Snapshot, *, limit: int | None, target: str = ""
         report.threads.append(Thread(
             tid, entry.title or tid, entry.cwd, entry.updated, status, source, pids, route,
             tid == current, turns.get(tid, ""), agent=entry.agent, parent=entry.parent,
-            root=entry.root, conflict=conflict, last_status=last_status))
+            root=entry.root, conflict=conflict, last_status=last_status, activity=activity))
     return report

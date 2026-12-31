@@ -93,8 +93,8 @@ test('badge order is client, backend ownership, then the real-time task state', 
   assert.equal(badges(second, { ...remote, client: 'desktop' })[0].text, 'Codex 桌面端');
   assert.equal(badges(first, { ...remote, client: 'shared' })[0].text, '共享后台');
   assert.equal(badges({ ...first, client: 'constructor' }, remote)[0].text, '客户端未知');
-  assert.equal(badges({ ...first, source: 'history' }, remote)[2].text, '未核实');
-  assert.deepEqual(badges(orphan, null).map(b => b.text), ['客户端未知', '归属未知', '未核实']);
+  assert.equal(badges({ ...first, source: 'history' }, remote)[2].text, '持锁中');
+  assert.deepEqual(badges(orphan, null).map(b => b.text), ['客户端未知', '归属未知', '状态未知']);
 });
 
 test('client, owner and task badges are searchable together', () => {
@@ -114,5 +114,26 @@ test('release requires explicit host permission for a local, non-current, confli
   }
   for (const b of [null, remote, { ...here, protected: true }, { ...here, isLocal: false }]) {
     assert.deepEqual(actions(ready, b), ['copy']);
+  }
+});
+
+test('turn record labels explain observed activity, while only live status can enable interrupts', () => {
+  for (const [state, label, group] of [
+    ['inProgress', '运行中·记录', 'active'], ['completed', '上轮完成', 'idle'],
+    ['interrupted', '上轮中断', 'idle'], ['failed', '上轮失败', 'idle'],
+    ['unfinished', '上轮未结束', 'unknown'], ['started', '已记录开始', 'unknown']
+  ]) {
+    const t = { ...first, status: 'unknown', source: 'history', activity: { state, at: 1700000000, source: 'history' } };
+    const [,, tag] = badges(t, remote);
+    assert.equal(tag.text, label);
+    assert.match(tag.title, /轮次记录/);
+    assert.match(tag.title, /2023/);
+    const data = { threads: [t], backends: [remote] };
+    assert.deepEqual(rows(data, group), [t]);
+    assert.equal(summarize(data)[group], 1);
+    assert.equal(actions(t, remote).includes('interrupt'), false);
+    const live = { ...t, status: 'idle', source: 'app-server' };
+    assert.equal(badges(live, remote)[2].text, '空闲');
+    assert.equal(statusHint(live), '由持锁后台实时报告。');
   }
 });

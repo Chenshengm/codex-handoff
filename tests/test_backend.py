@@ -7,7 +7,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from codex_handoff import backend, cli
-from codex_handoff.catalog import Entry, catalog, estimate
+from codex_handoff.catalog import Entry, catalog
+from codex_handoff.activity import read_activity
 from codex_handoff.scan import Process, Snapshot
 
 A = "11111111-2222-3333-4444-555555555555"
@@ -101,10 +102,10 @@ class BackendTests(unittest.TestCase):
         path.write_text('{"type":"event_msg","payload":{"type":"task_started"}}\n'
                         '{"type":"event_msg","payload":{"type":"agent_message","message":"task_complete"}}\n')
         entry = Entry(A, path=str(path))
-        self.assertEqual(estimate(self.home, entry), ("active", "rollout"))
+        self.assertEqual(read_activity(self.home, entry, OWNER)["state"], "started")
         with path.open("a") as f:
             f.write('{"type":"event_msg","payload":{"type":"turn_aborted"}}\n')
-        self.assertEqual(estimate(self.home, entry), ("idle", "rollout"))
+        self.assertEqual(read_activity(self.home, entry, OWNER)["state"], "interrupted")
 
     def test_legacy_list_cannot_interrupt(self):
         parsed = cli.parser().parse_args(cli._legacy(["--thread", A, "--list"]))
@@ -128,7 +129,7 @@ class BackendTests(unittest.TestCase):
         entries = {A: Entry(A, "shared"), B: Entry(B, "shared", agent=True, parent=A, root=A)}
         with patch.object(backend, "recent_conflicts", return_value={A: [99], B: [99]}), \
                 patch.object(backend, "catalog", return_value=(entries, [])), \
-                patch.object(backend, "estimate", return_value=("active", "rollout")):
+                patch.object(backend, "read_activity", return_value={"state": "started", "source": "rollout", "at": 0}):
             report = self.build()
         self.assertEqual([t.id for t in report.threads if t.conflict], [A])
         self.assertEqual(report.backend(77).threads, [A, B])
@@ -144,3 +145,16 @@ class BackendTests(unittest.TestCase):
         self.assertIn("按 R", text)
         self.assertNotIn(B, text)
         self.assertNotIn("运行中", text)
+
+    def test_recorded_in_progress_is_display_only_and_keeps_stop_protection(self):
+        activity = {"source": "history", "state": "inProgress", "at": 1700000000}
+        with patch.object(backend, "read_activity", return_value=activity):
+            report = self.build()
+        t = report.thread(A)
+        self.assertEqual(t.activity, activity)
+        self.assertEqual(t.status, "unknown")
+        self.assertEqual(t.last_status, "active")
+        self.assertEqual(t.route, "wait")
+        self.assertIn("运行中·记录", cli.summary(t))
+        with self.assertRaises(RuntimeError):
+            cli.resume_args(report, t)

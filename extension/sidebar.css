@@ -51,7 +51,7 @@ button:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
 }
 .meta {
   grid-area: meta; container-type: inline-size; color: var(--muted); display: flex; align-items: center;
-  gap: 3px 8px; font-size: max(11px, .9em); white-space: nowrap;
+  flex-wrap: wrap; gap: 3px 8px; font-size: max(11px, .9em); white-space: nowrap;
 }
 .action { color: var(--link); }
 .entry:hover .action { text-decoration: underline; }
@@ -73,10 +73,12 @@ button:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
 .client-desktop { color: var(--pink); }
 .client-shared, .here { color: var(--violet); }
 .other { color: var(--orange); }
-.active { color: var(--green); }
+.active, .record-active { color: var(--green); }
+.interrupted, .reported { color: var(--orange); }
+.failed { color: var(--vscode-errorForeground, var(--orange)); }
 .unknown { color: var(--amber); }
 .badge:last-child::before { content: ''; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
-.idle::before { box-sizing: border-box; border: 1px solid currentColor; background: transparent; }
+.idle::before, .record-active::before, .completed::before { box-sizing: border-box; border: 1px solid currentColor; background: transparent; }
 
 .menu {
   position: fixed; z-index: 1; right: 4px; max-height: calc(100vh - 8px); overflow-y: auto;

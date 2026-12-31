@@ -2,7 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { conversationId, editorTarget, identify, dashboardSnapshot, conflicts, within, createHandoff } = require('../extension/handoff');
+const { conversationId, editorTarget, identify, dashboardSnapshot, heldSessions, within, createHandoff } = require('../extension/handoff');
 const { canStop, stopPlan } = require('../extension/model');
 
 const id = '11111111-2222-3333-4444-555555555555';
@@ -135,17 +135,17 @@ test('recent conflicts are distinct from locks and current sessions are protecte
   for (const data of [here, current]) {
     assert.equal(data.threads[0].canTakeOver, false);
     assert.equal(data.backends[0].stoppable, false);
-    assert.deepEqual(conflicts(data), []);
+    assert.deepEqual(heldSessions(data), data.threads);
     const { service, calls } = fixture([data]);
     await service.pickLocked();
     assert.deepEqual(calls.map(c => c[0]), ['info']);
   }
   const other = sample(100);
-  assert.deepEqual(conflicts(other), []);
+  assert.deepEqual(heldSessions(other), other.threads);
   other.threads[0].conflict = true;
   here.threads[0].conflict = true;
-  assert.deepEqual(conflicts(other), other.threads);
-  assert.deepEqual(conflicts(here), here.threads);
+  assert.deepEqual(heldSessions(other), other.threads);
+  assert.deepEqual(heldSessions(here), here.threads);
 });
 
 test('child tasks are folded by ancestry only and remain protected during a stop', () => {
@@ -164,7 +164,7 @@ test('child tasks are folded by ancestry only and remain protected during a stop
   assert.deepEqual(view.backends[0].threads, [id, unrelated.id]);
   assert.equal(view.backends[0].agentCount, 1);
   assert.equal(child.canTakeOver, false);
-  assert.deepEqual(conflicts(data), []);
+  assert.deepEqual(heldSessions(data), [primary, unrelated]);
   const plan = stopPlan(b, data);
   assert.equal(plan.active, 1);
   assert.equal(plan.uncertain, true);
@@ -192,5 +192,31 @@ test('a bridged server remains local and only a recent idle conflict allows sing
   for (const patch of [{ current: true }, { agent: true }, { conflict: false }, { status: 'active' },
     { source: 'history' }, { status: 'unknown' }, { pids: [] }, { route: 'blocked' }]) {
     assert.equal(make(patch).threads[0].canRelease, false);
+  }
+});
+
+test('inventory lists all matched owners once, including ordinary local sessions, with conflicts first', () => {
+  const { sidebarRows } = require('../extension/main');
+  const data = sample(200);
+  const ordinary = data.threads[0];
+  ordinary.updated = 50;
+  const extra = { ...ordinary, id: 'other', pids: [201], conflict: true, updated: 1 };
+  const multi = { ...ordinary, id: 'multi', pids: [200, 201], route: 'blocked', updated: 4 };
+  const old = { ...ordinary, id: 'old', pids: [] };
+  const child = { ...ordinary, id: 'child', agent: true, root: id };
+  data.threads.push(extra, multi, old, child, { ...ordinary }, { ...ordinary, id: 'no-owner', pids: [-1] });
+  data.backends[0].threads.push(multi.id, child.id);
+  data.backends.push({ pid: 201, start: 3512, ppid: 70, threads: [extra.id, multi.id] });
+  const rows = sidebarRows(identify(data, 20));
+  assert.deepEqual(rows.map(r => r.id), ['other', id, 'multi']);
+  assert.equal(rows[0].conflict, true);
+  assert.equal(rows[1].agentCount, 1);
+  assert.equal(rows[1].conflict, false);
+  assert.equal(rows[1].isLocal, true);
+  assert.equal(rows[2].badges[1].text, '归属未知');
+  for (const row of rows.slice(1)) {
+    assert.equal(row.canRelease, false);
+    assert.equal(row.canTakeOver, false);
+    assert.equal(row.interrupt, false);
   }
 });

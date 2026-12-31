@@ -5,7 +5,15 @@
 (() => {
   const clean = value => String(value || '').replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').trim();
   const locked = t => t.pids.length > 0;
-  const states = { active: '运行中', idle: '空闲', unknown: '未核实' };
+  const states = { active: '运行中', idle: '空闲或已结束', unknown: '状态待确认' };
+  const records = {
+    inProgress: ['运行中·记录', 'record-active', 'active', '当前后台启动后开始的轮次，进度表仍标为进行中'],
+    completed: ['上轮完成', 'completed', 'idle', '最近一轮已完成'],
+    interrupted: ['上轮中断', 'interrupted', 'idle', '最近一轮已中断'],
+    failed: ['上轮失败', 'failed', 'idle', '最近一轮执行失败'],
+    started: ['已记录开始', 'unknown', 'unknown', '仅找到开始记录，无法确认是否仍在执行'],
+    unfinished: ['上轮未结束', 'unknown', 'unknown', '开始记录早于当前后台，不能据此判断仍在执行']
+  };
   const status = t => t.source === 'app-server' && ['active', 'idle'].includes(t.status) ? t.status : 'unknown';
   const owner = (t, b) => b && b.pid > 0 && t.pids.length === 1 && t.pids[0] === b.pid;
   const protectedOwner = (t, b) => t.current || t.isLocal || b.isLocal || b.protected;
@@ -13,12 +21,34 @@
     (t.route === 'attach' || t.route === 'wait');
   const conflict = (t, b) => t.conflict === true && (external(t, b) || (owner(t, b) && b.isLocal));
 
-  function statusHint(t) {
-    if (!locked(t)) return '未发现此会话的写锁。';
-    if (status(t) !== 'unknown') return '由持锁后台实时报告。';
-    const last = ['rollout', 'history'].includes(t.source) && ({ active: '任务开始', idle: '任务结束' })[t.last_status];
-    return '未获得后台的实时状态。' + (last ? '最近记录为' + last + '。' : '');
+  // Display evidence is separate from status(), which gates destructive actions.
+  function groupOf(t) {
+    const live = status(t);
+    if (live !== 'unknown') return live;
+    return records[t.activity?.state]?.[2] || 'unknown';
   }
+
+  function activityBadge(t) {
+    const live = status(t);
+    if (live !== 'unknown') {
+      return { text: live === 'active' ? '运行中' : '空闲', kind: live, title: '由持锁后台实时报告。' };
+    }
+    if (!locked(t)) return { text: '无写锁', kind: 'unknown', title: '未发现此会话的写锁。' };
+    const a = t.activity;
+    if (a && Object.hasOwn(records, a.state)) {
+      const [text, kind, , description] = records[a.state];
+      const when = a.at > 0 ? new Date(a.at * 1000).toLocaleString('zh-CN', { hour12: false }) : '';
+      const origin = a.source === 'history' ? '轮次记录' : '会话日志';
+      const time = when && ((['inProgress', 'started', 'unfinished'].includes(a.state) ? '开始于 ' : '结束于 ') + when);
+      const title = [description, [origin, time].filter(Boolean).join(' · '), '本地记录可能有延迟，未取得实时状态。'].join('\n');
+      return { text, kind, title };
+    }
+    const last = ['rollout', 'history'].includes(t.source) && ({ active: '任务开始', idle: '任务结束' })[t.last_status];
+    const title = '已检测到写锁。未获得后台的实时状态。' + (last ? '最近记录为' + last + '。' : '');
+    return { text: t.pids.length === 1 && t.pids[0] > 0 ? '持锁中' : '状态未知', kind: 'unknown', title };
+  }
+
+  function statusHint(t) { return activityBadge(t).title; }
 
   const clients = {
     vscode: ['Codex 扩展', '由 VS Code 的 Codex 扩展启动。'],
@@ -38,9 +68,7 @@
       : b.isLocal
         ? { text: '当前后台', kind: 'here', title: '当前 VS Code 窗口的 Codex 后台持有写锁。' }
         : { text: '其他后台', kind: 'other', title: '由本窗口以外的后台持锁。无法据此判断是否在另一台设备上。' };
-    const state = status(t);
-    return [{ text, kind: 'client-' + type, title }, location,
-      { text: states[state], kind: state, title: statusHint(t) }];
+    return [{ text, kind: 'client-' + type, title }, location, activityBadge(t)];
   }
 
   // Never merge by title. List an ambiguous owner once, outside the PID groups.
@@ -69,7 +97,7 @@
       for (const t of threads) {
         if (external(t, backend)) counts.external++;
         if (conflict(t, backend)) counts.conflict++;
-        counts[status(t)]++;
+        counts[groupOf(t)]++;
       }
     }
     return counts;
@@ -84,7 +112,7 @@
       const rows = threads.filter(t => {
         if (filter === 'external' && !external(t, backend)) return false;
         if (filter === 'conflict' && !conflict(t, backend)) return false;
-        if (Object.hasOwn(states, filter) && filter !== status(t)) return false;
+        if (Object.hasOwn(states, filter) && filter !== groupOf(t)) return false;
         return matches([label, t.title, t.cwd, t.id, t.pids.join(' '),
           ...badges(t, backend).map(badge => badge.text)].join(' '));
       });
@@ -108,7 +136,7 @@
   }
 
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { summarize, groups, actions, statusHint, badges };
+    module.exports = { summarize, groups, actions, statusHint, badges, activityBadge };
     return;
   }
 
@@ -170,9 +198,9 @@
     conflict: '只显示最近 30 分钟内报过占用、现在仍有写锁的会话。',
     external: '这些会话由其他客户端持有写锁。要在本窗口继续，请选择「接管到此窗口」。',
     all: '按 PID 查看后台持有的主会话。子任务已合并，当前会话受保护。',
-    active: '仅显示后台实时确认正在运行的主会话。选择「连回原后台」可继续查看长任务。',
-    idle: '后台已确认空闲。这些会话仍有写锁，切换客户端时可能需要接管。',
-    unknown: '尚未获得后台的实时状态。只有写锁或历史记录，无法判定任务是否仍在运行。'
+    active: '「运行中」由后台实时确认。「运行中·记录」来自已同步的轮次表，可能有延迟。',
+    idle: '「空闲」由后台实时确认。上轮完成、中断或失败仅表示最近一次记录的结果。',
+    unknown: '已检测到写锁，尚无足够记录判断最近一轮的执行状态。'
   };
   const tabs = {};
   const saved = api.getState() || {};
@@ -215,7 +243,7 @@
     el('dt', '', 'CLI 提示占用'), el('dd', '', '任务结束后离开原会话，刷新检查写锁。若仍被占用，可在持锁窗口选择解除方式。确认释放后再到 CLI 按 R 重试。'),
     el('dt', '', '顶部统计'), el('dd', '', '「全部后台」统计进程数，其余各项统计主会话数。搜索只筛选列表。'),
     el('dt', '', '已报占用'), el('dd', '', '最近 30 分钟内有占用报错。锁图标只表示存在写锁。'),
-    el('dt', '', '未核实'), el('dd', '', '没有实时状态。悬停可查看最近记录，运行中和空闲的计数只含后台确认的主会话。'));
+    el('dt', '', '轮次记录'), el('dd', '', '没有实时状态时优先显示已同步的轮次记录。悬停可查看来源和时间。持锁本身不能说明任务正在执行。'));
   help.append(descriptions);
   const configure = button('配置单会话解锁', 'secondary configure', 'configure', () => api.postMessage({ type: 'configure' }));
   configure.title = '可选设置。配置后重载窗口，使新的 Codex 后台支持单独释放空闲会话。';
