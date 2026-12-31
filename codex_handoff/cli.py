@@ -12,7 +12,7 @@ from collections import Counter
 from pathlib import Path
 
 from . import __version__
-from .actions import interrupt, state, stop
+from .actions import interrupt, release, state, stop
 from .backend import Report, Thread, inspect, shared_endpoint
 from .catalog import ID
 
@@ -51,6 +51,11 @@ def parser() -> argparse.ArgumentParser:
     one.add_argument("--start", type=int, help="预期的后台启动时间")
     one.add_argument("--turn", help="预期的活动轮次 ID")
     one.add_argument("--yes", action="store_true", help="跳过中断确认")
+    unlock = commands.add_parser("release", help="通过已启用单会话解锁的原连接释放指定空闲会话")
+    unlock.add_argument("thread", type=_tid)
+    unlock.add_argument("--pid", type=int, help="预期的持锁 PID")
+    unlock.add_argument("--start", type=int, help="预期的后台启动时间")
+    unlock.add_argument("--yes", action="store_true", help="跳过确认，需要 --pid 和 --start")
     end = commands.add_parser("stop", help="终止整个后台，影响同 PID 的全部会话")
     end.add_argument("pid", type=int)
     end.add_argument("--start", type=int, help="后台启动时间（list --json 中的 start）")
@@ -116,13 +121,16 @@ def listing(home: Path, args):
             agents = sum(by_id[i].agent for i in b.threads)
             print(f"PID {b.pid} · {b.kind} ({b.transport}) · {len(b.threads)-agents} 个持锁主会话"
                   f" · {agents} 个子任务{mode}")
+    kinds = {"vscode": "Codex 扩展", "cli": "Codex CLI", "desktop": "Codex 桌面端", "shared": "共享后台"}
+    owners = {b.pid: kinds.get(b.client, "客户端未知") for b in report.backends}
     visible = [t for t in report.threads if not t.agent or args.thread]
     for t in visible:
         extra = f" · {children[t.id]} 个子任务" if children[t.id] else ""
         marker = " · 近期打开时遇到占用" if t.conflict else ""
-        print(f"  {t.id}  {summary(t)}{extra}{marker}\n    {t.title}")
+        label = owners.get(t.pids[0], "客户端未知") + " · " if len(t.pids) == 1 else ""
+        print(f"  {t.id}  {label}{summary(t)}{extra}{marker}\n    {t.title}")
     if any(t.conflict for t in visible):
-        print("CLI 提示被占用时，请等任务完成，在持锁窗口返回聊天总览或关闭该会话标签，释放后回 CLI 按 R 重试。")
+        print("返回总览后若仍持锁，请在持锁窗口的后台总控选择解除方式。已启用单会话解锁时可执行 release UUID，释放后回 CLI 按 R 重试。")
     if not visible:
         if args.conflicts:
             print("未查到近 30 分钟内打开失败且仍被占用的主会话。可在 CLI 按 R 重试，稍后刷新，或用 list --locked 查看全部持锁主会话。")
@@ -183,6 +191,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "interrupt":
             print(interrupt(home, args.thread, yes=args.yes, expected_pid=args.pid,
                             start=args.start, turn=args.turn))
+        elif args.command == "release":
+            print(release(home, args.thread, yes=args.yes, expected_pid=args.pid, start=args.start))
         elif args.command == "stop":
             expected = set(args.expect.split(",")) if args.expect else None
             print(stop(home, args.pid, start=args.start, expected=expected, yes=args.yes,

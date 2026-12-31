@@ -7,7 +7,7 @@ import signal
 import time
 from pathlib import Path
 
-from . import ipc
+from . import bridge, ipc
 from .backend import Backend, Report, Thread, inspect, live_status, loaded, turn_id
 from .rpc import Client
 from .scan import process, scan
@@ -158,3 +158,42 @@ def stop(home: Path, pid: int, *, start: int | None = None, expected: set[str] |
         if not force or not forceable or sig == signal.SIGKILL:
             raise RuntimeError(message)
     raise RuntimeError("无法核实终止结果，请刷新。")
+
+
+def release(home: Path, tid: str, *, yes: bool, expected_pid: int | None = None,
+            start: int | None = None) -> str:
+    """Unsubscribe one idle thread through its own opt-in client connection."""
+    if yes and (expected_pid is None or start is None):
+        raise RuntimeError("非交互解除需要同时提供 --pid 和 --start。")
+    report = inspect(home, limit=0, target=tid)
+    t = report.thread(tid)
+    if t.current or t.agent or t.route == "blocked" or len(t.pids) != 1:
+        raise RuntimeError("目标受保护或没有唯一可核实的持锁方。")
+    b = report.backend(t.pids[0])
+    if b.protected or (expected_pid is not None and b.pid != expected_pid) or (start is not None and b.start != start):
+        raise RuntimeError("后台受保护或持锁方已变化，未解除占用。")
+    if not b.bridge_pid:
+        raise RuntimeError("原连接未启用单会话解锁。请在原窗口运行「配置单会话解锁」。")
+    if t.status != "idle" or t.source != "app-server":
+        raise RuntimeError("任务仍在运行或无法确认空闲，未解除占用。")
+    if not yes and not confirm(f"仅解除 {t.title}（{tid}）的占用，保留后台 PID {b.pid}？"):
+        return "已取消。"
+    current = scan(home)
+    owner = current.processes.get(b.pid)
+    if (current.warnings or current.holders.get(tid) != [b.pid] or not owner or owner.protected
+            or owner.start != b.start or owner.ppid != b.bridge_pid):
+        raise RuntimeError("持锁方已变化，未解除占用。")
+    bridge.request(home, b.bridge_pid, b.pid, tid, "release")
+    deadline = time.monotonic() + 6
+    while True:
+        now = scan(home)
+        holders = now.holders.get(tid, [])
+        if now.warnings:
+            raise RuntimeError("已请求退订，写锁状态暂时无法核实。请刷新。")
+        if not holders:
+            return f"已确认会话 {tid[-8:]} 的写锁释放。其他会话未操作，回 CLI 按 R 重试。若切回旧窗口时只看到缓存，等其他任务完成后重载窗口。"
+        if holders != [b.pid]:
+            raise RuntimeError("写锁归属已变化，请刷新查看当前持锁方。")
+        if time.monotonic() >= deadline:
+            raise RuntimeError("已请求退订，但原后台仍持锁。请检查订阅该会话的窗口，稍后刷新。")
+        time.sleep(0.25)

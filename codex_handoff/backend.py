@@ -6,10 +6,12 @@ import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from . import bridge
+from .clients import client_kind
 from .catalog import ID, Entry, catalog, estimate
 from .conflicts import recent_conflicts
 from .rpc import Client
-from .scan import Process, Snapshot, scan
+from .scan import Process, Snapshot, process, scan
 
 
 @dataclass
@@ -41,6 +43,9 @@ class Backend:
     stoppable: bool
     transport: str
     ppid: int = 0
+    client: str = "unknown"
+    bridge_pid: int = 0
+    host_pid: int = 0
 
 
 @dataclass
@@ -160,6 +165,23 @@ def build(home: Path, snapshot: Snapshot, *, limit: int | None, target: str = ""
         safe = bool(threads) and not protected and p.kind == "app-server" and not snapshot.warnings
         safe = safe and all(ID.fullmatch(t) and holders[t] == [pid] for t in threads)
         transport, path = listener(home, p)
+        bridge_pid, host_pid = 0, p.ppid
+        if transport == "stdio":
+            parent = process(p.ppid)
+            if parent and parent.exe.startswith("python"):
+                # Protect a launcher-owned process even if its socket is down.
+                host_pid = parent.ppid
+                if bridge.endpoint(home, p.ppid).is_socket():
+                    bridge_pid = p.ppid
+                    for tid in threads:
+                        if not ID.fullmatch(tid) or holders[tid] != [pid]:
+                            continue
+                        try:
+                            live[tid] = bridge.request(home, bridge_pid, pid, tid, "status")
+                        except (OSError, RuntimeError):
+                            safe = False
+                            report.warnings.append(f"PID {pid} 的单会话解锁接口不可用，请刷新。")
+                            break
         if path and threads:
             try:
                 with Client(path, pid) as client:
@@ -180,7 +202,9 @@ def build(home: Path, snapshot: Snapshot, *, limit: int | None, target: str = ""
             except (OSError, RuntimeError):
                 safe = False
                 report.warnings.append(f"PID {pid} 的 Unix 接口不可用，已保留原后台。")
-        report.backends.append(Backend(pid, p.start, p.kind, protected, threads, safe, transport, p.ppid))
+        report.backends.append(Backend(
+            pid, p.start, p.kind, protected, threads, safe, transport, p.ppid,
+            client_kind(p, transport, bridge_pid), bridge_pid, host_pid))
 
     attempts = recent_conflicts(home) if holders else {}
     recent = sorted((e for e in entries.values() if e.id not in holders and not e.agent),
@@ -192,7 +216,7 @@ def build(home: Path, snapshot: Snapshot, *, limit: int | None, target: str = ""
         entry = entries.get(tid, Entry(tid))
         pids = holders.get(tid, [])
         status, source, last_status = "unknown", "unknown", "unknown"
-        if tid in live and pids[0] in report.endpoints:
+        if tid in live and (pids[0] in report.endpoints or report.backend(pids[0]).bridge_pid):
             status, source = live[tid], "app-server"
         elif pids:
             # A lifecycle record may be stale. Keep it as a safety hint for
@@ -203,7 +227,7 @@ def build(home: Path, snapshot: Snapshot, *, limit: int | None, target: str = ""
             route = "blocked"
         elif not pids:
             route = "resume"
-        elif source == "app-server" and status != "unknown":
+        elif source == "app-server" and status != "unknown" and pids[0] in report.endpoints:
             route = "attach"
         else:
             route = "wait"

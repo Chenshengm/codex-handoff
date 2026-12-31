@@ -2,7 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { groups, summarize, actions, statusHint } = require('../extension/dashboard');
+const { groups, summarize, actions, statusHint, badges } = require('../extension/dashboard');
 
 const first = { id: 'a', title: 'Run tests', cwd: '/work/project', status: 'active', source: 'app-server',
   route: 'attach', turn: 'one', pids: [11], canTakeOver: true, conflict: true, agentCount: 3 };
@@ -81,4 +81,38 @@ test('only verified external owners can be taken over and only live tasks can be
   assert.deepEqual(actions(orphan, null), ['copy']);
   assert.deepEqual(actions({ ...first, pids: [11, 22] }, remote), ['copy']);
   assert.equal(groups({ ...snapshot, backends: [{ ...remote, stoppable: false }] }, '')[0].canStop, false);
+});
+
+test('badge order is client, backend ownership, then the real-time task state', () => {
+  const tags = badges({ ...first, client: 'cli' }, { ...remote, client: 'shared' });
+  assert.deepEqual(tags.map(b => b.text), ['Codex CLI', '其他后台', '运行中']);
+  assert.deepEqual(tags.map(b => b.kind), ['client-cli', 'other', 'active']);
+  assert.match(tags[1].title, /无法据此判断/);
+  assert.deepEqual(badges(local, { ...here, client: 'vscode' }).map(b => b.text),
+    ['Codex 扩展', '当前后台', '空闲']);
+  assert.equal(badges(second, { ...remote, client: 'desktop' })[0].text, 'Codex 桌面端');
+  assert.equal(badges(first, { ...remote, client: 'shared' })[0].text, '共享后台');
+  assert.equal(badges({ ...first, client: 'constructor' }, remote)[0].text, '客户端未知');
+  assert.equal(badges({ ...first, source: 'history' }, remote)[2].text, '未核实');
+  assert.deepEqual(badges(orphan, null).map(b => b.text), ['客户端未知', '归属未知', '未核实']);
+});
+
+test('client, owner and task badges are searchable together', () => {
+  const data = { ...snapshot, backends: [{ ...remote, client: 'cli' }, here] };
+  assert.deepEqual(groups(data, 'cLI 其他后台 运行中', 'all')[0].rows, [first]);
+  assert.deepEqual(groups(data, '当前后台 空闲', 'all')[0].rows, [local]);
+  assert.deepEqual(groups(data, '桌面端', 'all'), []);
+});
+
+test('release requires explicit host permission for a local, non-current, conflicted main thread', () => {
+  const ready = { ...local, canRelease: true };
+  assert.deepEqual(actions(ready, here), ['release', 'copy']);
+  assert.deepEqual(actions(ready, { ...here, bridge_pid: 321 }), ['release', 'copy']);
+  for (const t of [{ current: true }, { status: 'active' }, { agent: true }, { route: 'blocked' },
+    { canRelease: false }, { conflict: false }, { pids: [11, 22] }]) {
+    assert.deepEqual(actions({ ...ready, ...t }, here), ['copy']);
+  }
+  for (const b of [null, remote, { ...here, protected: true }, { ...here, isLocal: false }]) {
+    assert.deepEqual(actions(ready, b), ['copy']);
+  }
 });

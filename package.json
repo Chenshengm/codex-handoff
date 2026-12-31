@@ -2,7 +2,7 @@
   "name": "codex-handoff",
   "displayName": "Codex Handoff",
   "description": "在 VS Code 中找到打开失败且仍被占用的 Codex 会话，查看写锁归属，接管会话或连回原后台。",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "codex-handoff",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
@@ -75,7 +75,8 @@
           "name": "最近遇到占用",
           "when": "codexHandoff.integrated && chatgpt.doesNotSupportSecondarySidebar",
           "visibility": "collapsed",
-          "icon": "extension/handoff.svg"
+          "icon": "extension/handoff.svg",
+          "type": "webview"
         }
       ],
       "codexSecondaryViewContainer": [
@@ -84,7 +85,8 @@
           "name": "最近遇到占用",
           "when": "codexHandoff.integrated && !chatgpt.doesNotSupportSecondarySidebar",
           "visibility": "collapsed",
-          "icon": "extension/handoff.svg"
+          "icon": "extension/handoff.svg",
+          "type": "webview"
         }
       ]
     },
@@ -164,6 +166,16 @@
         "title": "查看占用处理步骤和按钮说明",
         "category": "Codex Handoff",
         "icon": "$(question)"
+      },
+      {
+        "command": "codexHandoff.release",
+        "title": "查看本窗口的解除占用选项…",
+        "category": "Codex Handoff"
+      },
+      {
+        "command": "codexHandoff.configure",
+        "title": "配置单会话解锁",
+        "category": "Codex Handoff"
       }
     ],
     "menus": {
@@ -198,6 +210,10 @@
         },
         {
           "command": "codexHandoff.folder",
+          "when": "false"
+        },
+        {
+          "command": "codexHandoff.release",
           "when": "false"
         }
       ],
@@ -236,42 +252,52 @@
           "command": "codexHandoff.help",
           "when": "view == codexHandoff.sessions || view == codexHandoff.locks || view == codexHandoff.secondaryLocks",
           "group": "navigation@5"
+        },
+        {
+          "command": "codexHandoff.configure",
+          "when": "view == codexHandoff.sessions || view == codexHandoff.locks || view == codexHandoff.secondaryLocks",
+          "group": "settings"
         }
       ],
       "view/item/context": [
         {
           "command": "codexHandoff.open",
-          "when": "(view == codexHandoff.sessions || view == codexHandoff.locks || view == codexHandoff.secondaryLocks) && viewItem =~ /^threadOpen/",
+          "when": "view == codexHandoff.sessions && viewItem =~ /^threadOpen/",
           "group": "inline"
         },
         {
           "command": "codexHandoff.wait",
-          "when": "(view == codexHandoff.sessions || view == codexHandoff.locks || view == codexHandoff.secondaryLocks) && viewItem =~ /^threadWait/",
+          "when": "view == codexHandoff.sessions && viewItem =~ /^threadWait/",
           "group": "inline"
         },
         {
           "command": "codexHandoff.watch",
-          "when": "(view == codexHandoff.sessions || view == codexHandoff.locks || view == codexHandoff.secondaryLocks) && viewItem =~ /^thread/",
+          "when": "view == codexHandoff.sessions && viewItem =~ /^thread/",
           "group": "navigation@1"
         },
         {
           "command": "codexHandoff.copy",
-          "when": "(view == codexHandoff.sessions || view == codexHandoff.locks || view == codexHandoff.secondaryLocks) && viewItem =~ /^thread/",
+          "when": "view == codexHandoff.sessions && viewItem =~ /^thread/",
           "group": "navigation@2"
         },
         {
           "command": "codexHandoff.interrupt",
-          "when": "(view == codexHandoff.sessions || view == codexHandoff.locks || view == codexHandoff.secondaryLocks) && viewItem =~ /Interrupt$/",
+          "when": "view == codexHandoff.sessions && viewItem =~ /Interrupt$/",
           "group": "terminate"
         },
         {
           "command": "codexHandoff.stop",
-          "when": "(view == codexHandoff.sessions || view == codexHandoff.locks || view == codexHandoff.secondaryLocks) && viewItem == stoppable",
+          "when": "view == codexHandoff.sessions && viewItem == stoppable",
           "group": "terminate"
         },
         {
           "command": "codexHandoff.takeover",
-          "when": "(view == codexHandoff.sessions || view == codexHandoff.locks || view == codexHandoff.secondaryLocks) && viewItem =~ /^thread(Open|Wait)Locked/",
+          "when": "view == codexHandoff.sessions && viewItem =~ /^thread(Open|Wait)Locked/",
+          "group": "navigation@0"
+        },
+        {
+          "command": "codexHandoff.release",
+          "when": "view == codexHandoff.sessions && viewItem == threadRelease",
           "group": "navigation@0"
         }
       ],

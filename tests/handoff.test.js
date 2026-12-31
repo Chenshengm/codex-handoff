@@ -64,7 +64,7 @@ test('current host shows only the retry instructions, a free conversation opens 
   const { calls, service } = fixture([local, sample()]);
   await service.takeover(uri);
   assert.deepEqual(calls.map(c => c[0]), ['info']);
-  assert.match(calls[0][1], /无需接管.*按 R/);
+  assert.match(calls[0][1], /无需接管.*总控/);
   await service.takeover(uri);
   assert.deepEqual(calls[1], ['vscode.openWith', uri, editor, { preview: false, preserveFocus: false }]);
 });
@@ -171,4 +171,26 @@ test('child tasks are folded by ancestry only and remain protected during a stop
   assert.ok(plan.args.includes([id, child.id, unrelated.id].join(',')));
   assert.match(plan.affected, /1 个子任务/);
   assert.throws(() => stopPlan(view.backends[0], data));
+});
+
+test('a bridged server remains local and only a recent idle conflict allows single-thread release', () => {
+  const { sidebarRows } = require('../extension/main');
+  const make = patch => identify({
+    backends: [{ pid: 111, start: 500, ppid: 110, bridge_pid: 110, host_pid: 109, kind: 'app-server',
+      client: 'vscode', threads: [id], stoppable: true }],
+    threads: [{ id, pids: [111], route: 'wait', status: 'idle', source: 'app-server', conflict: true, ...patch }]
+  }, 109);
+  const snapshot = make();
+  const [row] = sidebarRows(snapshot);
+  assert.equal(row.isLocal, true);
+  assert.equal(row.bridge, true);
+  assert.equal(row.canRelease, true);
+  assert.equal(row.canTakeOver, false);
+  assert.equal(row.interrupt, false);
+  assert.equal(snapshot.backends[0].stoppable, false);
+  assert.deepEqual(row.badges.map(b => b.text), ['Codex 扩展', '当前后台', '空闲']);
+  for (const patch of [{ current: true }, { agent: true }, { conflict: false }, { status: 'active' },
+    { source: 'history' }, { status: 'unknown' }, { pids: [] }, { route: 'blocked' }]) {
+    assert.equal(make(patch).threads[0].canRelease, false);
+  }
 });

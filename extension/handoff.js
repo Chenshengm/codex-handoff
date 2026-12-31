@@ -42,7 +42,7 @@ function identify(snapshot, hostPid) {
     if (t.agent && t.root && t.pids.length) counts.set(t.root, (counts.get(t.root) || 0) + 1);
   }
   for (const b of snapshot.backends) {
-    b.isLocal = b.kind === 'app-server' && b.ppid === hostPid;
+    b.isLocal = b.kind === 'app-server' && hostPid > 0 && (b.ppid === hostPid || b.host_pid === hostPid);
     b.agentCount = b.threads.filter(id => byId.get(id)?.agent).length;
     if (b.threads.some(id => byId.get(id)?.current)) b.protected = true;
     if (b.isLocal || b.protected || b.threads.length === b.agentCount) b.stoppable = false;
@@ -51,6 +51,9 @@ function identify(snapshot, hostPid) {
     const b = t.pids.length === 1 && byPid.get(t.pids[0]);
     t.isLocal = !!b?.isLocal;
     t.agentCount = counts.get(t.id) || 0;
+    t.canRelease = !!(t.conflict && t.isLocal && !t.current && !t.agent && !b.protected &&
+      b.threads.includes(t.id) && t.route === 'wait' && t.status !== 'active' &&
+      (!b.bridge_pid || (t.status === 'idle' && t.source === 'app-server')));
     t.canTakeOver = !!(b && b.threads.includes(t.id) && !b.isLocal && !b.protected &&
       !t.current && !t.agent && ['wait', 'attach'].includes(t.route));
   }
@@ -167,7 +170,7 @@ function createHandoff({ vscode, refresh, change, stop, terminal, delay = sleep 
       const snapshot = await refresh();
       const { thread, backend } = getTarget(snapshot, id);
       if (thread.current || backend?.isLocal || backend?.protected) {
-        window.showInformationMessage('此会话已由本窗口或当前后台持有，无需接管。要转到 CLI，请等任务完成，回到聊天总览或关闭会话标签，释放后按 R。');
+        window.showInformationMessage('此会话已由本窗口或当前后台持有，无需接管。要转到 CLI，请在任务完成后回总览，再到后台总控查看解除选项。');
         return;
       }
       if (!backend) return await openEditor(id, false);

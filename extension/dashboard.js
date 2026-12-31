@@ -7,7 +7,7 @@
   const locked = t => t.pids.length > 0;
   const states = { active: '运行中', idle: '空闲', unknown: '未核实' };
   const status = t => t.source === 'app-server' && ['active', 'idle'].includes(t.status) ? t.status : 'unknown';
-  const owner = (t, b) => b && t.pids.length === 1 && t.pids[0] === b.pid;
+  const owner = (t, b) => b && b.pid > 0 && t.pids.length === 1 && t.pids[0] === b.pid;
   const protectedOwner = (t, b) => t.current || t.isLocal || b.isLocal || b.protected;
   const external = (t, b) => t.canTakeOver === true && owner(t, b) && !protectedOwner(t, b) &&
     (t.route === 'attach' || t.route === 'wait');
@@ -18,6 +18,29 @@
     if (status(t) !== 'unknown') return '由持锁后台实时报告。';
     const last = ['rollout', 'history'].includes(t.source) && ({ active: '任务开始', idle: '任务结束' })[t.last_status];
     return '未获得后台的实时状态。' + (last ? '最近记录为' + last + '。' : '');
+  }
+
+  const clients = {
+    vscode: ['Codex 扩展', '由 VS Code 的 Codex 扩展启动。'],
+    cli: ['Codex CLI', '由命令行客户端持有。'],
+    desktop: ['Codex 桌面端', '由 Codex 桌面应用启动。'],
+    shared: ['共享后台', '多个客户端可以连接同一后台，无法确定当前使用的客户端。'],
+    unknown: ['客户端未知', '当前信息不足以识别客户端。']
+  };
+
+  function badges(t, b) {
+    const verified = owner(t, b);
+    const client = t.client || b?.client;
+    const type = verified && Object.hasOwn(clients, client) ? client : 'unknown';
+    const [text, title] = clients[type];
+    const location = !verified
+      ? { text: '归属未知', kind: 'unresolved', title: '未核实唯一持锁后台。' }
+      : b.isLocal
+        ? { text: '当前后台', kind: 'here', title: '当前 VS Code 窗口的 Codex 后台持有写锁。' }
+        : { text: '其他后台', kind: 'other', title: '由本窗口以外的后台持锁。无法据此判断是否在另一台设备上。' };
+    const state = status(t);
+    return [{ text, kind: 'client-' + type, title }, location,
+      { text: states[state], kind: state, title: statusHint(t) }];
   }
 
   // Never merge by title. List an ambiguous owner once, outside the PID groups.
@@ -62,7 +85,8 @@
         if (filter === 'external' && !external(t, backend)) return false;
         if (filter === 'conflict' && !conflict(t, backend)) return false;
         if (Object.hasOwn(states, filter) && filter !== status(t)) return false;
-        return matches([label, t.title, t.cwd, t.id, t.pids.join(' ')].join(' '));
+        return matches([label, t.title, t.cwd, t.id, t.pids.join(' '),
+          ...badges(t, backend).map(badge => badge.text)].join(' '));
       });
       if (rows.length || (backend && !threads.length && filter === 'all' && matches(label))) {
         result.push({ key, backend, rows, total: threads.length, canStop });
@@ -72,6 +96,8 @@
   }
 
   function actions(t, b) {
+    if (t.canRelease === true && t.conflict === true && !t.current && !t.agent && owner(t, b) &&
+        b.isLocal && !b.protected && t.route !== 'blocked' && status(t) !== 'active') return ['release', 'copy'];
     if (!external(t, b)) return ['copy'];
     const list = ['handoff'];
     if (t.route === 'attach') {
@@ -82,17 +108,19 @@
   }
 
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { summarize, groups, actions, statusHint };
+    module.exports = { summarize, groups, actions, statusHint, badges };
     return;
   }
 
   const api = acquireVsCodeApi();
   const root = document.getElementById('app');
-  const labels = { handoff: '接管到此窗口', attach: '连回原后台',
+  const labels = { handoff: '接管到此窗口', attach: '连回原后台', release: '单独解锁', reload: '重载窗口解除…',
     interrupt: '中断任务', stop: '终止后台', copy: '复制会话 ID' };
   const hints = {
     handoff: '选择如何释放旧写锁，再在本窗口打开原会话。',
     attach: '在终端连接原共享后台，让正在执行的任务继续运行。',
+    release: '通过原连接取消订阅这条空闲会话，保留后台和其他任务。',
+    reload: '重启整个窗口的扩展和 Codex 后台，影响同后台的所有会话。检测到运行中任务时不重载，操作前需要再次确认。',
     interrupt: '只请求中断当前一轮，保留后台。写锁仍可能存在。',
     stop: '终止整个后台，包括此 PID 下所有会话和子任务。请先在旧窗口返回聊天总览。'
   };
@@ -167,7 +195,7 @@
   const field = el('label', 'search');
   const search = el('input');
   search.type = 'search';
-  search.placeholder = '搜索会话、目录、ID 或 PID';
+  search.placeholder = '搜会话、标签、目录、ID 或 PID';
   search.setAttribute('aria-label', search.placeholder);
   search.value = saved.search || '';
   search.addEventListener('input', () => { save(); draw(); });
@@ -182,13 +210,16 @@
   for (const [key, hint] of Object.entries(hints)) {
     descriptions.append(el('dt', '', labels[key]), el('dd', '', hint));
   }
-  descriptions.append(el('dt', '', 'PID'), el('dd', '', '后台进程编号。同一编号下的主会话和子任务共用一个后台。'),
-    el('dt', '', 'CLI 提示占用'), el('dd', '', '等任务完成，在持锁的 Codex 窗口返回聊天总览或关闭原会话标签，再到 CLI 按 R 重试。'),
+  descriptions.append(el('dt', '', '每行标签'), el('dd', '', '从左到右依次为客户端、后台归属和任务状态。「其他后台」可能在同一台机器上。'),
+    el('dt', '', 'PID'), el('dd', '', '后台进程编号。同一编号下的主会话和子任务共用一个后台。'),
+    el('dt', '', 'CLI 提示占用'), el('dd', '', '任务结束后离开原会话，刷新检查写锁。若仍被占用，可在持锁窗口选择解除方式。确认释放后再到 CLI 按 R 重试。'),
     el('dt', '', '顶部统计'), el('dd', '', '「全部后台」统计进程数，其余各项统计主会话数。搜索只筛选列表。'),
     el('dt', '', '已报占用'), el('dd', '', '最近 30 分钟内有占用报错。锁图标只表示存在写锁。'),
     el('dt', '', '未核实'), el('dd', '', '没有实时状态。悬停可查看最近记录，运行中和空闲的计数只含后台确认的主会话。'));
   help.append(descriptions);
-  tools.append(field, help);
+  const configure = button('配置单会话解锁', 'secondary configure', 'configure', () => api.postMessage({ type: 'configure' }));
+  configure.title = '可选设置。配置后重载窗口，使新的 Codex 后台支持单独释放空闲会话。';
+  tools.append(field, configure, help);
   const alert = el('div', 'warning');
   alert.setAttribute('role', 'alert');
   const list = el('div', 'list');
@@ -197,15 +228,16 @@
   let snapshot;
   let busy = false;
   function action(type, key, b, t) {
-    const label = labels[type];
+    const mode = type === 'release' && !b.bridge_pid ? 'reload' : type;
+    const label = labels[mode];
     const payload = { type };
     if (b) Object.assign(payload, { pid: b.pid, start: b.start });
     if (t) payload.id = t.id;
-    const btn = button(type === 'copy' ? '' : label, 'action ' + type,
+    const btn = button(type === 'copy' ? '' : label, 'action ' + mode,
       [key, type, t?.id].join(':'), () => api.postMessage(payload));
     const target = t ? clean(t.title) || t.id : 'PID ' + b.pid;
     btn.setAttribute('aria-label', label + ' · ' + target);
-    btn.title = type === 'copy' ? label + ' · ' + t.id : hints[type];
+    btn.title = type === 'copy' ? label + ' · ' + t.id : hints[mode];
     if (type === 'copy') btn.append(icon('copy'));
     btn.disabled = busy && type !== 'copy';
     return btn;
@@ -233,16 +265,28 @@
     id.title = '会话 ID · ' + t.id;
     const path = el('span', 'path', clean(t.cwd));
     path.title = path.textContent;
+    id.append(action('copy', key, b, t));
     meta.append(id, path);
     info.append(title, meta);
-    const state = status(t);
-    const badge = el('span', 'state ' + state, states[state]);
-    badge.title = statusHint(t);
+    const tags = el('div', 'badges');
+    for (const { kind, text, title } of badges(t, b)) {
+      const tag = el('span', 'badge ' + kind, text);
+      tag.title = title;
+      tags.append(tag);
+    }
     const controls = el('div', 'controls');
-    for (const type of actions(t, b)) controls.append(action(type, key, b, t));
-    item.append(info, badge, controls);
+    const available = actions(t, b);
+    for (const type of available) {
+      if (type !== 'copy') controls.append(action(type, key, b, t));
+    }
+    item.append(info, tags);
+    if (controls.childElementCount) item.append(controls);
+    else item.classList.add('readonly');
     if (b?.isLocal && conflict(t, b)) {
-      item.append(el('div', 'retry', '本窗口持有写锁。请等任务完成，在 Codex 扩展返回聊天总览或关闭原会话标签，再到 CLI 按 R 重试。'));
+      const step = !available.includes('release') ? '请等任务完成后离开该会话，再刷新检查写锁。'
+        : b.bridge_pid ? '离开该会话后，选择「单独解锁」。'
+          : '离开会话后仍有锁？请先检查同后台的其他任务，重载将影响整个窗口。';
+      item.append(el('div', 'retry', step + '确认释放后，到 CLI 按 R 重试。'));
     }
     return item;
   }
@@ -295,6 +339,7 @@
   }
 
   function draw() {
+    configure.disabled = busy;
     if (!snapshot) return;
     const counts = summarize(snapshot);
     for (const [key, n] of Object.entries(tabs)) {
@@ -319,7 +364,7 @@
           tab.focus();
         });
         go.title = guides[target];
-        feedback.append(el('p', '', 'CLI 提示占用时，请先在持锁的 Codex 扩展返回聊天总览或关闭原会话标签，再按 R 重试。'), go);
+        feedback.append(el('p', '', 'CLI 仍提示占用时，稍后刷新或按会话 ID 查找持锁后台。返回聊天总览后写锁可能仍会保留。'), go);
       }
       panels.push(feedback);
     }
