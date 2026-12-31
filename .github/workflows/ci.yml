@@ -1,0 +1,51 @@
+name: Test and package
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: python -Werror -m unittest discover -s tests -v
+      - run: node --test tests/*.test.js
+      - run: python -m pip install . && codex-handoff --version
+      - run: npx --yes @vscode/vsce@3.9.2 package --no-dependencies
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codex-handoff-vsix
+          path: '*.vsix'
+          if-no-files-found: error
+
+  release:
+    needs: test
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: codex-handoff-vsix
+      - name: Publish the tagged extension
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          file="codex-handoff-${GITHUB_REF_NAME#v}.vsix"
+          sha256sum "$file" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" "$file" SHA256SUMS --repo "$GITHUB_REPOSITORY" --verify-tag --title "Codex Handoff $GITHUB_REF_NAME" --notes "在 VS Code 中选择 Install from VSIX，将扩展安装到运行 Codex 的 Linux 主机。用法和兼容范围见仓库 README。"

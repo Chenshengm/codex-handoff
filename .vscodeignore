@@ -1,0 +1,8 @@
+**
+!package.json
+!LICENSE
+!README.md
+!handoff.py
+!codex_handoff/*.py
+!extension/*.js
+!extension/*.svg
